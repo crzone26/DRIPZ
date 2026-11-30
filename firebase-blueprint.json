@@ -1,0 +1,142 @@
+{
+  "entities": {
+    "VaultProfile": {
+      "title": "VaultProfile",
+      "description": "User E2EE vault configuration and key-derivation verification metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the vault owner." },
+        "displayName": { "type": "string", "description": "User display name." },
+        "username": { "type": "string", "description": "Unique handle without spaces for DRIPZ profile." },
+        "recoveryEmail": { "type": "string", "description": "Recovery email address for username/passphrase reminders." },
+        "vaultSaltB64": { "type": "string", "description": "Base64 PBKDF2 salt for master key derivation." },
+        "vaultVerifierB64": { "type": "string", "description": "AES-256-GCM encrypted verification token." },
+        "kdfIterations": { "type": "integer", "description": "PBKDF2 iteration count." },
+        "encryptionAlgo": { "type": "string", "enum": ["AES-256-GCM"] },
+        "totalBytesUsed": { "type": "integer", "description": "Total encrypted audio bytes in the cloud vault." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "displayName", "vaultSaltB64", "vaultVerifierB64", "kdfIterations", "encryptionAlgo", "totalBytesUsed", "createdAt", "updatedAt"]
+    },
+    "VaultFolder": {
+      "title": "VaultFolder",
+      "description": "End-to-end encrypted folder inside the user's DRIPZ cloud vault.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner UID." },
+        "cipherNameB64": { "type": "string", "description": "AES-256-GCM encrypted folder name." },
+        "colorToken": { "type": "string", "enum": ["CYAN", "LIME", "AMBER", "CRIMSON", "VIOLET", "SLATE"] },
+        "iconKey": { "type": "string", "enum": ["FOLDER", "VINYL", "STUDIO", "FLAC", "FAVORITE", "LIVE"] },
+        "parentFolderId": { "type": "string", "description": "Parent folder ID or empty string for root." },
+        "trackCount": { "type": "integer", "description": "Count of tracks in this folder." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "cipherNameB64", "colorToken", "iconKey", "parentFolderId", "trackCount", "createdAt", "updatedAt"]
+    },
+    "AudioTrack": {
+      "title": "AudioTrack",
+      "description": "Encrypted high-fidelity & spatial audio track manifest synced across devices.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "folderId": { "type": "string" },
+        "cipherTitleB64": { "type": "string" },
+        "cipherArtistB64": { "type": "string" },
+        "cipherCoverB64": { "type": "string", "description": "AES-256-GCM encrypted embedded cover art thumbnail (Base64) or empty string if absent." },
+        "cipherLyricsB64": { "type": "string", "description": "AES-256-GCM encrypted embedded or LRC synced lyrics (Base64) or empty string if absent." },
+        "hasSyncedLyrics": { "type": "boolean", "description": "True if lyrics contain LRC timestamps." },
+        "urbanGenre": { "type": "string", "enum": ["RAP", "HIP_HOP", "DRILL", "RNB", "TRAP"], "description": "Enforced DRIPZ urban genre." },
+        "wrappedDekB64": { "type": "string" },
+        "audioFormat": { "type": "string", "enum": ["FLAC", "WAV", "EC3", "MP4", "ALAC", "AIFF", "OPUS", "AAC", "MP3", "OGG", "M4A"] },
+        "mimeType": { "type": "string" },
+        "sampleRateHz": { "type": "integer" },
+        "bitDepth": { "type": "integer" },
+        "bitrateKbps": { "type": "integer" },
+        "durationMs": { "type": "integer" },
+        "originalSizeBytes": { "type": "integer" },
+        "chunkCount": { "type": "integer" },
+        "sha256Hex": { "type": "string" },
+        "favorite": { "type": "boolean" },
+        "cloudSynced": { "type": "boolean" },
+        "spatialAudio": { "type": "boolean" },
+        "uploadedFromDeviceId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "folderId", "cipherTitleB64", "cipherArtistB64", "cipherCoverB64", "wrappedDekB64", "audioFormat", "mimeType", "sampleRateHz", "bitDepth", "bitrateKbps", "durationMs", "originalSizeBytes", "chunkCount", "sha256Hex", "favorite", "cloudSynced", "spatialAudio", "uploadedFromDeviceId", "createdAt", "updatedAt"]
+    },
+    "EncryptedChunk": {
+      "title": "EncryptedChunk",
+      "description": "Single AES-256-GCM encrypted audio payload chunk stored in the DRIPZ cloud vault.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "chunkIndex": { "type": "integer" },
+        "cipherB64": { "type": "string", "description": "Base64-encoded AES-256-GCM encrypted audio chunk." },
+        "ivB64": { "type": "string" },
+        "plainByteLength": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "chunkIndex", "cipherB64", "ivB64", "plainByteLength", "createdAt"]
+    },
+    "EncryptedPlaylist": {
+      "title": "EncryptedPlaylist",
+      "description": "Custom E2EE playlist containing ordered track IDs and Dolby Atmos 3D spatial mode preference.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "cipherNameB64": { "type": "string" },
+        "trackIds": { "type": "array", "items": { "type": "string" }, "maxItems": 200 },
+        "dolbyAtmosEnabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "cipherNameB64", "trackIds", "dolbyAtmosEnabled", "createdAt", "updatedAt"]
+    },
+    "SyncedDevice": {
+      "title": "SyncedDevice",
+      "description": "Device linked to the user's DRIPZ library (Android, iOS, Desktop).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "deviceName": { "type": "string" },
+        "platform": { "type": "string", "enum": ["ANDROID", "IOS", "DESKTOP"] },
+        "appVersion": { "type": "string" },
+        "keyFingerprint": { "type": "string" },
+        "offlineTracksCount": { "type": "integer" },
+        "syncStatus": { "type": "string", "enum": ["SYNCED", "SYNCING", "OFFLINE"] },
+        "lastSyncAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "deviceName", "platform", "appVersion", "keyFingerprint", "offlineTracksCount", "syncStatus", "lastSyncAt", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/VaultProfile" },
+      "description": "User E2EE vault configuration and verification metadata."
+    },
+    "/users/{userId}/folders/{folderId}": {
+      "schema": { "$ref": "#/entities/VaultFolder" },
+      "description": "User's encrypted audio folders."
+    },
+    "/users/{userId}/tracks/{trackId}": {
+      "schema": { "$ref": "#/entities/AudioTrack" },
+      "description": "User's encrypted Hi-Fi & spatial audio track metadata manifests."
+    },
+    "/users/{userId}/tracks/{trackId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/EncryptedChunk" },
+      "description": "AES-256-GCM encrypted binary audio chunks for DRIPZ cloud vault storage."
+    },
+    "/users/{userId}/playlists/{playlistId}": {
+      "schema": { "$ref": "#/entities/EncryptedPlaylist" },
+      "description": "User's custom E2EE playlists."
+    },
+    "/users/{userId}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/SyncedDevice" },
+      "description": "Synced multi-device registry for Android, iOS, and Desktop clients."
+    }
+  }
+}

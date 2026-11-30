@@ -1,0 +1,6 @@
+{
+  "name": "DRIPZ",
+  "description": "Bóveda personal de música urbana DRIPZ en la nube con cifrado de extremo a extremo, audio espacial Dolby Atmos 3D, soporte MP3, MP4, EC3, FLAC y WAV, carpetas, playlists personalizadas y reproducción sin conexión.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

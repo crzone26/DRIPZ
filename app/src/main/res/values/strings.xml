@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">DRIPZ</string>
+    <string name="brand_tagline">Todos los géneros · Hi-Fi en la nube</string>
+    <string name="auth_title">Tu nube musical gratis (50 GB).</string>
+    <string name="auth_subtitle">Sube, organiza y reproduce cualquier género o subgénero musical desde la nube sin llenar tu teléfono. Crea tu perfil con @usuario o entra con Google. Tus canciones siguen seguras aunque desinstales DRIPZ.</string>
+    <string name="sign_in_google">Continuar con Google</string>
+    <string name="sign_in_guest">Continuar como invitado</string>
+    <string name="nav_vault">Nube</string>
+    <string name="nav_folders">Carpetas</string>
+    <string name="nav_equalizer">Ecualizador</string>
+    <string name="nav_upload">Subir</string>
+    <string name="nav_devices">Dispositivos</string>
+    <string name="nav_settings">Ajustes</string>
+    <string name="upload_song">Subir audio</string>
+    <string name="create_folder">Nueva carpeta</string>
+    <string name="vault_setup_title">Crea tu perfil DRIPZ</string>
+    <string name="vault_unlock_title">Sincroniza tu perfil DRIPZ</string>
+    <string name="vault_passphrase_label">Contraseña de cuenta anterior</string>
+    <string name="vault_unlock_action">Continuar</string>
+    <string name="vault_create_action">Crear perfil y activar 50 GB</string>
+</resources>

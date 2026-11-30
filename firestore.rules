@@ -1,0 +1,291 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- Validation Helpers ---
+
+    function isValidVaultProfile(data, userId) {
+      return data.userId == userId &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             (!('username' in data) || (data.username is string && data.username.size() <= 40 && data.username.matches('^$|^[a-zA-Z0-9._-]{3,30}$'))) &&
+             (!('recoveryEmail' in data) || (data.recoveryEmail is string && data.recoveryEmail.size() <= 120)) &&
+             data.vaultSaltB64 is string && data.vaultSaltB64.size() >= 16 && data.vaultSaltB64.size() <= 128 &&
+             data.vaultVerifierB64 is string && data.vaultVerifierB64.size() >= 16 && data.vaultVerifierB64.size() <= 256 &&
+             data.kdfIterations is int && data.kdfIterations >= 100000 && data.kdfIterations <= 600000 &&
+             data.encryptionAlgo == 'AES-256-GCM' &&
+             data.totalBytesUsed is int && data.totalBytesUsed >= 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidVaultFolder(data, userId) {
+      return data.userId == userId &&
+             data.cipherNameB64 is string && data.cipherNameB64.size() >= 1 && data.cipherNameB64.size() <= 512 &&
+             data.colorToken in ['CYAN', 'LIME', 'AMBER', 'CRIMSON', 'VIOLET', 'SLATE'] &&
+             data.iconKey in ['FOLDER', 'VINYL', 'STUDIO', 'FLAC', 'FAVORITE', 'LIVE'] &&
+             data.parentFolderId is string && data.parentFolderId.size() <= 128 &&
+             data.trackCount is int && data.trackCount >= 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAudioTrack(data, userId) {
+      return data.userId == userId &&
+             data.folderId is string && data.folderId.size() <= 128 &&
+             data.cipherTitleB64 is string && data.cipherTitleB64.size() >= 1 && data.cipherTitleB64.size() <= 512 &&
+             data.cipherArtistB64 is string && data.cipherArtistB64.size() >= 1 && data.cipherArtistB64.size() <= 512 &&
+             data.cipherCoverB64 is string && data.cipherCoverB64.size() <= 200000 &&
+             (!('cipherLyricsB64' in data) || (data.cipherLyricsB64 is string && data.cipherLyricsB64.size() <= 120000)) &&
+             (!('hasSyncedLyrics' in data) || data.hasSyncedLyrics is bool) &&
+             (!('urbanGenre' in data) || (data.urbanGenre is string && data.urbanGenre.size() >= 1 && data.urbanGenre.size() <= 48)) &&
+             data.wrappedDekB64 is string && data.wrappedDekB64.size() >= 16 && data.wrappedDekB64.size() <= 256 &&
+             data.audioFormat in ['FLAC', 'WAV', 'EC3', 'MP4', 'ALAC', 'AIFF', 'OPUS', 'AAC', 'MP3', 'OGG', 'M4A'] &&
+             data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 64 &&
+             data.sampleRateHz is int && data.sampleRateHz >= 0 && data.sampleRateHz <= 384000 &&
+             data.bitDepth is int && data.bitDepth >= 0 && data.bitDepth <= 64 &&
+             data.bitrateKbps is int && data.bitrateKbps >= 0 && data.bitrateKbps <= 20000 &&
+             data.durationMs is int && data.durationMs >= 0 &&
+             data.originalSizeBytes is int && data.originalSizeBytes >= 0 &&
+             data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 60 &&
+             data.sha256Hex is string && data.sha256Hex.size() == 64 &&
+             data.favorite is bool &&
+             data.cloudSynced is bool &&
+             data.spatialAudio is bool &&
+             data.uploadedFromDeviceId is string && data.uploadedFromDeviceId.size() >= 1 && data.uploadedFromDeviceId.size() <= 128 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidEncryptedChunk(data, userId) {
+      return data.userId == userId &&
+             data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 60 &&
+             data.cipherB64 is string && data.cipherB64.size() >= 1 && data.cipherB64.size() <= 800000 &&
+             data.ivB64 is string && data.ivB64.size() >= 12 && data.ivB64.size() <= 64 &&
+             data.plainByteLength is int && data.plainByteLength > 0 && data.plainByteLength <= 550000 &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidEncryptedPlaylist(data, userId) {
+      return data.userId == userId &&
+             data.cipherNameB64 is string && data.cipherNameB64.size() >= 1 && data.cipherNameB64.size() <= 512 &&
+             data.trackIds is list && data.trackIds.size() <= 200 &&
+             (data.trackIds.size() == 0 || (data.trackIds[0] is string && data.trackIds[0].size() <= 128)) &&
+             data.dolbyAtmosEnabled is bool &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSyncedDevice(data, userId) {
+      return data.userId == userId &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 80 &&
+             data.platform in ['ANDROID', 'IOS', 'DESKTOP'] &&
+             data.appVersion is string && data.appVersion.size() >= 1 && data.appVersion.size() <= 32 &&
+             data.keyFingerprint is string && data.keyFingerprint.size() >= 8 && data.keyFingerprint.size() <= 64 &&
+             data.offlineTracksCount is int && data.offlineTracksCount >= 0 &&
+             data.syncStatus in ['SYNCED', 'SYNCING', 'OFFLINE'] &&
+             isValidTimestamp(data.lastSyncAt) &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    // --- Collection Match Rules ---
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'vaultSaltB64', 'vaultVerifierB64',
+                         'kdfIterations', 'encryptionAlgo', 'totalBytesUsed', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'username', 'recoveryEmail',
+                         'vaultSaltB64', 'vaultVerifierB64', 'kdfIterations', 'encryptionAlgo',
+                         'totalBytesUsed', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidVaultProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidVaultProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().vaultSaltB64 == existing().vaultSaltB64 &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'username', 'recoveryEmail', 'totalBytesUsed', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /folders/{folderId} {
+        allow get: if isOwner(userId) && isValidId(folderId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(folderId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'cipherNameB64', 'colorToken', 'iconKey',
+                           'parentFolderId', 'trackCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'cipherNameB64', 'colorToken', 'iconKey',
+                           'parentFolderId', 'trackCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidVaultFolder(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(folderId) &&
+                         isValidVaultFolder(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'cipherNameB64', 'colorToken', 'iconKey', 'parentFolderId', 'trackCount', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(folderId);
+      }
+
+      match /tracks/{trackId} {
+        allow get: if isOwner(userId) && isValidId(trackId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(trackId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'folderId', 'cipherTitleB64', 'cipherArtistB64', 'cipherCoverB64',
+                           'wrappedDekB64', 'audioFormat', 'mimeType', 'sampleRateHz', 'bitDepth',
+                           'bitrateKbps', 'durationMs', 'originalSizeBytes', 'chunkCount', 'sha256Hex',
+                           'favorite', 'cloudSynced', 'spatialAudio', 'uploadedFromDeviceId',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'folderId', 'cipherTitleB64', 'cipherArtistB64', 'cipherCoverB64',
+                           'cipherLyricsB64', 'hasSyncedLyrics', 'urbanGenre',
+                           'wrappedDekB64', 'audioFormat', 'mimeType', 'sampleRateHz', 'bitDepth',
+                           'bitrateKbps', 'durationMs', 'originalSizeBytes', 'chunkCount', 'sha256Hex',
+                           'favorite', 'cloudSynced', 'spatialAudio', 'uploadedFromDeviceId',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidAudioTrack(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(trackId) &&
+                         isValidAudioTrack(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().sha256Hex == existing().sha256Hex &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'folderId', 'cipherTitleB64', 'cipherArtistB64', 'cipherCoverB64', 'cipherLyricsB64',
+                           'hasSyncedLyrics', 'urbanGenre', 'favorite', 'cloudSynced', 'chunkCount', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(trackId);
+
+        match /chunks/{chunkId} {
+          allow get: if isOwner(userId) && isValidId(trackId) && isValidId(chunkId);
+          allow list: if isOwner(userId) && isValidId(trackId);
+
+          allow create: if isOwner(userId) &&
+                           isValidId(trackId) &&
+                           isValidId(chunkId) &&
+                           incoming().keys().hasAll([
+                             'userId', 'chunkIndex', 'cipherB64', 'ivB64', 'plainByteLength', 'createdAt'
+                           ]) &&
+                           incoming().keys().hasOnly([
+                             'userId', 'chunkIndex', 'cipherB64', 'ivB64', 'plainByteLength', 'createdAt'
+                           ]) &&
+                           isValidEncryptedChunk(incoming(), userId);
+
+          allow update: if false;
+
+          allow delete: if isOwner(userId) && isValidId(trackId) && isValidId(chunkId);
+        }
+      }
+
+      match /playlists/{playlistId} {
+        allow get: if isOwner(userId) && isValidId(playlistId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(playlistId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'cipherNameB64', 'trackIds', 'dolbyAtmosEnabled', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'cipherNameB64', 'trackIds', 'dolbyAtmosEnabled', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidEncryptedPlaylist(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(playlistId) &&
+                         isValidEncryptedPlaylist(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'cipherNameB64', 'trackIds', 'dolbyAtmosEnabled', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(playlistId);
+      }
+
+      match /devices/{deviceId} {
+        allow get: if isOwner(userId) && isValidId(deviceId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(deviceId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'deviceName', 'platform', 'appVersion',
+                           'keyFingerprint', 'offlineTracksCount', 'syncStatus', 'lastSyncAt', 'createdAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'deviceName', 'platform', 'appVersion',
+                           'keyFingerprint', 'offlineTracksCount', 'syncStatus', 'lastSyncAt', 'createdAt'
+                         ]) &&
+                         isValidSyncedDevice(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(deviceId) &&
+                         isValidSyncedDevice(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'deviceName', 'appVersion', 'keyFingerprint', 'offlineTracksCount', 'syncStatus', 'lastSyncAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(deviceId);
+      }
+    }
+  }
+}
