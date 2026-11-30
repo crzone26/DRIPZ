@@ -445,6 +445,30 @@ class DripzAudioPlayer(
         } catch (_: Exception) {
         }
 
+        val low60Mb = eqConfig.bandLevelsMb.getOrElse(0) { 0 }
+        val low230Mb = eqConfig.bandLevelsMb.getOrElse(1) { 0 }
+        val peakLowMb = maxOf(low60Mb, low230Mb)
+        val estimatedBassBoostMb = (eqConfig.bassBoostStrength * 0.65f).toInt()
+        val combinedLowLoadMb = peakLowMb + estimatedBassBoostMb + eqConfig.loudnessGainMb
+        val safeHeadroomCeilingMb = 650
+
+        val headroomTrimMb = if (eqConfig.antiDistortionLimiter && combinedLowLoadMb > safeHeadroomCeilingMb) {
+            ((combinedLowLoadMb - safeHeadroomCeilingMb) * 0.72f).toInt().coerceIn(0, 900)
+        } else {
+            0
+        }
+        val effectiveBassBoost = if (eqConfig.antiDistortionLimiter) {
+            eqConfig.bassBoostStrength.coerceIn(0, 620)
+        } else {
+            eqConfig.bassBoostStrength.coerceIn(0, 1000)
+        }
+        val effectiveLoudnessMb = if (eqConfig.antiDistortionLimiter) {
+            val bassPenalty = (combinedLowLoadMb - safeHeadroomCeilingMb).coerceAtLeast(0)
+            (eqConfig.loudnessGainMb - bassPenalty).coerceIn(0, 350)
+        } else {
+            eqConfig.loudnessGainMb.coerceIn(0, 1000)
+        }
+
         try {
             equalizer?.let { eq ->
                 eq.enabled = eqConfig.enabled
@@ -453,7 +477,7 @@ class DripzAudioPlayer(
                 val minLevel = range[0].toInt()
                 val maxLevel = range[1].toInt()
                 for (band in 0 until bandCount) {
-                    val requested = eqConfig.bandLevelsMb.getOrElse(band) { 0 }
+                    val requested = eqConfig.bandLevelsMb.getOrElse(band) { 0 } - headroomTrimMb
                     eq.setBandLevel(band.toShort(), requested.coerceIn(minLevel, maxLevel).toShort())
                 }
             }
@@ -462,9 +486,9 @@ class DripzAudioPlayer(
 
         try {
             bassBoost?.let { bb ->
-                bb.enabled = eqConfig.enabled && eqConfig.bassBoostStrength > 0
+                bb.enabled = eqConfig.enabled && effectiveBassBoost > 0
                 if (bb.strengthSupported) {
-                    bb.setStrength(eqConfig.bassBoostStrength.coerceIn(0, 1000).toShort())
+                    bb.setStrength(effectiveBassBoost.toShort())
                 }
             }
         } catch (_: Exception) {
@@ -472,8 +496,8 @@ class DripzAudioPlayer(
 
         try {
             loudnessEnhancer?.let { le ->
-                le.enabled = eqConfig.enabled && eqConfig.loudnessGainMb > 0
-                le.setTargetGain(eqConfig.loudnessGainMb.coerceIn(0, 1000))
+                le.enabled = eqConfig.enabled && effectiveLoudnessMb > 0
+                le.setTargetGain(effectiveLoudnessMb)
             }
         } catch (_: Exception) {
         }

@@ -76,7 +76,7 @@ service cloud.firestore {
              data.bitrateKbps is int && data.bitrateKbps >= 0 && data.bitrateKbps <= 20000 &&
              data.durationMs is int && data.durationMs >= 0 &&
              data.originalSizeBytes is int && data.originalSizeBytes >= 0 &&
-             data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 60 &&
+             data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 260 &&
              data.sha256Hex is string && data.sha256Hex.size() == 64 &&
              data.favorite is bool &&
              data.cloudSynced is bool &&
@@ -88,10 +88,10 @@ service cloud.firestore {
 
     function isValidEncryptedChunk(data, userId) {
       return data.userId == userId &&
-             data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 60 &&
-             data.cipherB64 is string && data.cipherB64.size() >= 1 && data.cipherB64.size() <= 800000 &&
+             data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 260 &&
+             data.cipherB64 is string && data.cipherB64.size() >= 1 && data.cipherB64.size() <= 960000 &&
              data.ivB64 is string && data.ivB64.size() >= 12 && data.ivB64.size() <= 64 &&
-             data.plainByteLength is int && data.plainByteLength > 0 && data.plainByteLength <= 550000 &&
+             data.plainByteLength is int && data.plainByteLength > 0 && data.plainByteLength <= 700000 &&
              isValidTimestamp(data.createdAt);
     }
 

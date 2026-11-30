@@ -57,10 +57,12 @@ class ThemePreferencesRepository(private val context: Context) {
                 enabled = prefs[KEY_EQ_ENABLED] ?: true,
                 preset = preset,
                 bandLevelsMb = parsedBands,
-                bassBoostStrength = prefs[KEY_BASS_BOOST] ?: 450,
+                bassBoostStrength = prefs[KEY_BASS_BOOST] ?: 350,
                 spatialStrength = prefs[KEY_SPATIAL_STRENGTH] ?: 750,
-                loudnessGainMb = prefs[KEY_LOUDNESS_GAIN] ?: 200
-            )
+                loudnessGainMb = prefs[KEY_LOUDNESS_GAIN] ?: 150,
+                antiDistortionLimiter = prefs[KEY_EQ_ANTI_DISTORTION] ?: true
+            ),
+            mechanicAutoCheckEnabled = prefs[KEY_MECHANIC_AUTO_CHECK] ?: true
         )
     }
 
@@ -155,7 +157,12 @@ class ThemePreferencesRepository(private val context: Context) {
             prefs[KEY_BASS_BOOST] = config.bassBoostStrength
             prefs[KEY_SPATIAL_STRENGTH] = config.spatialStrength
             prefs[KEY_LOUDNESS_GAIN] = config.loudnessGainMb
+            prefs[KEY_EQ_ANTI_DISTORTION] = config.antiDistortionLimiter
         }
+    }
+
+    suspend fun setMechanicAutoCheckEnabled(enabled: Boolean) {
+        context.themeDataStore.edit { it[KEY_MECHANIC_AUTO_CHECK] = enabled }
     }
 
     private companion object {
@@ -176,6 +183,8 @@ class ThemePreferencesRepository(private val context: Context) {
         val KEY_BASS_BOOST = intPreferencesKey("eq_bass_boost")
         val KEY_SPATIAL_STRENGTH = intPreferencesKey("eq_spatial_strength")
         val KEY_LOUDNESS_GAIN = intPreferencesKey("eq_loudness_gain")
+        val KEY_EQ_ANTI_DISTORTION = booleanPreferencesKey("eq_anti_distortion_limiter")
+        val KEY_MECHANIC_AUTO_CHECK = booleanPreferencesKey("mechanic_auto_check_5min")
         val KEY_GUEST_MODE = booleanPreferencesKey("guest_mode_active")
     }
 }

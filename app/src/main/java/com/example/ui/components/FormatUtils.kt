@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -55,6 +56,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -109,6 +111,8 @@ fun folderIcon(key: FolderIconKey): ImageVector = when (key) {
     FolderIconKey.LIVE -> Icons.Rounded.GraphicEq
 }
 
+private val coverBitmapCache = object : LruCache<Long, ImageBitmap>(180) {}
+
 @Composable
 fun TrackCoverArt(
     coverBytes: ByteArray?,
@@ -117,11 +121,14 @@ fun TrackCoverArt(
 ) {
     val decodedBitmap = remember(coverBytes) {
         if (coverBytes != null && coverBytes.isNotEmpty()) {
-            try {
+            val key = (System.identityHashCode(coverBytes).toLong() shl 32) or (coverBytes.size.toLong() and 0xFFFFFFFFL)
+            coverBitmapCache.get(key) ?: try {
                 val opts = BitmapFactory.Options().apply {
                     inPreferredConfig = Bitmap.Config.ARGB_8888
                 }
-                BitmapFactory.decodeByteArray(coverBytes, 0, coverBytes.size, opts)?.asImageBitmap()
+                BitmapFactory.decodeByteArray(coverBytes, 0, coverBytes.size, opts)?.asImageBitmap()?.also { bmp ->
+                    coverBitmapCache.put(key, bmp)
+                }
             } catch (_: Exception) {
                 null
             }

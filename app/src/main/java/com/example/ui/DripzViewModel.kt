@@ -4,6 +4,14 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.AiEqSuggestion
+import com.example.ai.AppTelemetrySnapshot
+import com.example.ai.DripzAiMechanic
+import com.example.ai.DripzTelemetryInspector
+import com.example.ai.MechanicAiState
+import com.example.ai.MechanicChatMessage
+import com.example.ai.MechanicHealthReport
+import com.example.ai.MechanicRepairAction
 import com.example.crypto.DeviceKeyStoreManager
 import com.example.crypto.DripzCryptoEngine
 import com.example.data.local.FolderTreeAudioScan
@@ -40,21 +48,33 @@ import com.example.player.DripzAudioPlayer
 import com.example.player.PlayerUiState
 import com.example.ui.theme.AccentPreset
 import com.example.ui.theme.DarkPalettePreset
+import com.example.ui.transfers.UploadQueueState
+import com.example.ui.transfers.UploadTransferItem
+import com.example.ui.transfers.UploadTransferStatus
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.OutputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.SecretKey
 
 sealed interface UiState<out T> {
@@ -113,6 +133,24 @@ class DripzViewModel(
     private val _transferStatus = MutableStateFlow<TransferStatus?>(null)
     val transferStatus: StateFlow<TransferStatus?> = _transferStatus.asStateFlow()
 
+    private val uploadQueueMutex = Mutex()
+    private val uploadQueueItems = LinkedHashMap<String, UploadTransferItem>()
+    private val uploadSelectedIds = LinkedHashSet<String>()
+    private val liveProgressById = ConcurrentHashMap<String, Float>()
+    private val activeUploadJobs = ConcurrentHashMap<String, Job>()
+    private val reservedCloudBytes = AtomicLong(0L)
+    private val progressEmitPending = AtomicBoolean(false)
+    private val _uploadQueueState = MutableStateFlow(UploadQueueState(isCloudBacked = repository.isCloudBacked))
+    val uploadQueueState: StateFlow<UploadQueueState> = _uploadQueueState.asStateFlow()
+
+    private data class CachedDecryptedFolder(val signature: Int, val value: DecryptedFolder)
+    private data class CachedDecryptedTrack(val signature: Int, val value: DecryptedTrack)
+    private data class CachedDecryptedPlaylist(val signature: Int, val value: DecryptedPlaylist)
+
+    private val folderDecryptCache = ConcurrentHashMap<String, CachedDecryptedFolder>()
+    private val trackDecryptCache = ConcurrentHashMap<String, CachedDecryptedTrack>()
+    private val playlistDecryptCache = ConcurrentHashMap<String, CachedDecryptedPlaylist>()
+
     private val _vaultError = MutableStateFlow<String?>(null)
     val vaultError: StateFlow<String?> = _vaultError.asStateFlow()
 
@@ -130,6 +168,18 @@ class DripzViewModel(
         )
     )
     val serverHealth: StateFlow<ServerHealthResult> = _serverHealth.asStateFlow()
+
+    private val aiMechanic = DripzAiMechanic()
+    private val _mechanicReport = MutableStateFlow(MechanicHealthReport())
+    val mechanicReport: StateFlow<MechanicHealthReport> = _mechanicReport.asStateFlow()
+
+    private val _mechanicAiState = MutableStateFlow<MechanicAiState>(MechanicAiState.Idle)
+    val mechanicAiState: StateFlow<MechanicAiState> = _mechanicAiState.asStateFlow()
+
+    private val _mechanicMessages = MutableStateFlow<List<MechanicChatMessage>>(emptyList())
+    val mechanicMessages: StateFlow<List<MechanicChatMessage>> = _mechanicMessages.asStateFlow()
+
+    private var mechanicChatJob: Job? = null
 
     val playerState: StateFlow<PlayerUiState> = player.state
 
@@ -243,31 +293,45 @@ class DripzViewModel(
                 if (key == null) {
                     UiState.Success(emptyList())
                 } else {
+                    val keySig = System.identityHashCode(key)
                     val decrypted = state.data.map { folder ->
-                        val name = try {
-                            DripzCryptoEngine.decryptText(folder.cipherNameB64, key)
-                        } catch (_: Exception) {
-                            "Carpeta cifrada"
+                        var sig = keySig
+                        sig = 31 * sig + folder.cipherNameB64.hashCode()
+                        sig = 31 * sig + folder.colorToken.hashCode()
+                        sig = 31 * sig + folder.iconKey.hashCode()
+                        sig = 31 * sig + folder.parentFolderId.hashCode()
+                        sig = 31 * sig + folder.trackCount.hashCode()
+                        val cached = folderDecryptCache[folder.id]
+                        if (cached != null && cached.signature == sig) {
+                            cached.value
+                        } else {
+                            val name = try {
+                                DripzCryptoEngine.decryptText(folder.cipherNameB64, key)
+                            } catch (_: Exception) {
+                                "Carpeta cifrada"
+                            }
+                            DecryptedFolder(
+                                id = folder.id,
+                                name = name,
+                                colorToken = FolderColorToken.fromRaw(folder.colorToken),
+                                iconKey = FolderIconKey.fromRaw(folder.iconKey),
+                                parentFolderId = folder.parentFolderId,
+                                trackCount = folder.trackCount,
+                                createdAt = folder.createdAt
+                            ).also { folderDecryptCache[folder.id] = CachedDecryptedFolder(sig, it) }
                         }
-                        DecryptedFolder(
-                            id = folder.id,
-                            name = name,
-                            colorToken = FolderColorToken.fromRaw(folder.colorToken),
-                            iconKey = FolderIconKey.fromRaw(folder.iconKey),
-                            parentFolderId = folder.parentFolderId,
-                            trackCount = folder.trackCount,
-                            createdAt = folder.createdAt
-                        )
                     }.sortedBy { it.name.lowercase() }
                     UiState.Success(decrypted)
                 }
             }
         }
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
-        initialValue = UiState.Loading
-    )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = UiState.Loading
+        )
 
     val tracksState: StateFlow<UiState<List<DecryptedTrack>>> = combine(
         rawTracksState,
@@ -281,81 +345,100 @@ class DripzViewModel(
                 if (key == null) {
                     UiState.Success(emptyList())
                 } else {
+                    val keySig = System.identityHashCode(key)
                     val cachedIds = offlineStorage.getCachedTrackIds(currentUserId)
                     val decrypted = state.data.map { track ->
-                        val title = try {
-                            DripzCryptoEngine.decryptText(track.cipherTitleB64, key)
-                        } catch (_: Exception) {
-                            "Audio cifrado"
-                        }
-                        val artist = try {
-                            DripzCryptoEngine.decryptText(track.cipherArtistB64, key)
-                        } catch (_: Exception) {
-                            "Desconocido"
-                        }
-                        val dek = if (track.cipherCoverB64.isNotBlank() || track.cipherLyricsB64.isNotBlank()) {
-                            try {
-                                DripzCryptoEngine.unwrapDek(track.wrappedDekB64, key)
+                        val isCachedOffline = track.id in cachedIds
+                        var sig = keySig
+                        sig = 31 * sig + track.folderId.hashCode()
+                        sig = 31 * sig + track.cipherTitleB64.hashCode()
+                        sig = 31 * sig + track.cipherArtistB64.hashCode()
+                        sig = 31 * sig + track.cipherCoverB64.hashCode()
+                        sig = 31 * sig + track.cipherLyricsB64.hashCode()
+                        sig = 31 * sig + track.urbanGenre.hashCode()
+                        sig = 31 * sig + track.favorite.hashCode()
+                        sig = 31 * sig + track.cloudSynced.hashCode()
+                        sig = 31 * sig + isCachedOffline.hashCode()
+                        val cached = trackDecryptCache[track.id]
+                        if (cached != null && cached.signature == sig) {
+                            cached.value
+                        } else {
+                            val title = try {
+                                DripzCryptoEngine.decryptText(track.cipherTitleB64, key)
                             } catch (_: Exception) {
+                                "Audio cifrado"
+                            }
+                            val artist = try {
+                                DripzCryptoEngine.decryptText(track.cipherArtistB64, key)
+                            } catch (_: Exception) {
+                                "Desconocido"
+                            }
+                            val dek = if (track.cipherCoverB64.isNotBlank() || track.cipherLyricsB64.isNotBlank()) {
+                                try {
+                                    DripzCryptoEngine.unwrapDek(track.wrappedDekB64, key)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            } else {
                                 null
                             }
-                        } else {
-                            null
-                        }
-                        val coverBytes = if (track.cipherCoverB64.isNotBlank() && dek != null) {
-                            try {
-                                DripzCryptoEngine.decryptBytesFromB64(track.cipherCoverB64, dek)
-                            } catch (_: Exception) {
+                            val coverBytes = if (track.cipherCoverB64.isNotBlank() && dek != null) {
+                                try {
+                                    DripzCryptoEngine.decryptBytesFromB64(track.cipherCoverB64, dek)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            } else {
                                 null
                             }
-                        } else {
-                            null
-                        }
-                        val lyricsText = if (track.cipherLyricsB64.isNotBlank() && dek != null) {
-                            try {
-                                String(DripzCryptoEngine.decryptBytesFromB64(track.cipherLyricsB64, dek), Charsets.UTF_8)
-                            } catch (_: Exception) {
+                            val lyricsText = if (track.cipherLyricsB64.isNotBlank() && dek != null) {
+                                try {
+                                    String(DripzCryptoEngine.decryptBytesFromB64(track.cipherLyricsB64, dek), Charsets.UTF_8)
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                            } else {
                                 ""
                             }
-                        } else {
-                            ""
+                            DecryptedTrack(
+                                id = track.id,
+                                folderId = track.folderId,
+                                title = title,
+                                artist = artist,
+                                coverBytes = coverBytes,
+                                lyricsText = lyricsText,
+                                hasSyncedLyrics = track.hasSyncedLyrics || LrcParser.hasSyncedTimestamps(lyricsText),
+                                urbanGenre = UrbanGenre.fromRaw(track.urbanGenre),
+                                wrappedDekB64 = track.wrappedDekB64,
+                                audioFormat = AudioFormat.fromRaw(track.audioFormat),
+                                mimeType = track.mimeType,
+                                sampleRateHz = track.sampleRateHz,
+                                bitDepth = track.bitDepth,
+                                bitrateKbps = track.bitrateKbps,
+                                durationMs = track.durationMs,
+                                originalSizeBytes = track.originalSizeBytes,
+                                chunkCount = track.chunkCount,
+                                sha256Hex = track.sha256Hex,
+                                favorite = track.favorite,
+                                cloudSynced = track.cloudSynced,
+                                cachedOffline = isCachedOffline,
+                                spatialAudio = track.spatialAudio,
+                                uploadedFromDeviceId = track.uploadedFromDeviceId,
+                                createdAt = track.createdAt
+                            ).also { trackDecryptCache[track.id] = CachedDecryptedTrack(sig, it) }
                         }
-                        DecryptedTrack(
-                            id = track.id,
-                            folderId = track.folderId,
-                            title = title,
-                            artist = artist,
-                            coverBytes = coverBytes,
-                            lyricsText = lyricsText,
-                            hasSyncedLyrics = track.hasSyncedLyrics || LrcParser.hasSyncedTimestamps(lyricsText),
-                            urbanGenre = UrbanGenre.fromRaw(track.urbanGenre),
-                            wrappedDekB64 = track.wrappedDekB64,
-                            audioFormat = AudioFormat.fromRaw(track.audioFormat),
-                            mimeType = track.mimeType,
-                            sampleRateHz = track.sampleRateHz,
-                            bitDepth = track.bitDepth,
-                            bitrateKbps = track.bitrateKbps,
-                            durationMs = track.durationMs,
-                            originalSizeBytes = track.originalSizeBytes,
-                            chunkCount = track.chunkCount,
-                            sha256Hex = track.sha256Hex,
-                            favorite = track.favorite,
-                            cloudSynced = track.cloudSynced,
-                            cachedOffline = track.id in cachedIds,
-                            spatialAudio = track.spatialAudio,
-                            uploadedFromDeviceId = track.uploadedFromDeviceId,
-                            createdAt = track.createdAt
-                        )
                     }.sortedByDescending { it.createdAt?.seconds ?: 0L }
                     UiState.Success(decrypted)
                 }
             }
         }
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
-        initialValue = UiState.Loading
-    )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = UiState.Loading
+        )
 
     val playlistsState: StateFlow<UiState<List<DecryptedPlaylist>>> = combine(
         rawPlaylistsState,
@@ -368,29 +451,41 @@ class DripzViewModel(
                 if (key == null) {
                     UiState.Success(emptyList())
                 } else {
+                    val keySig = System.identityHashCode(key)
                     val decrypted = state.data.map { pl ->
-                        val name = try {
-                            DripzCryptoEngine.decryptText(pl.cipherNameB64, key)
-                        } catch (_: Exception) {
-                            "Playlist cifrada"
+                        var sig = keySig
+                        sig = 31 * sig + pl.cipherNameB64.hashCode()
+                        sig = 31 * sig + pl.trackIds.hashCode()
+                        sig = 31 * sig + pl.dolbyAtmosEnabled.hashCode()
+                        val cached = playlistDecryptCache[pl.id]
+                        if (cached != null && cached.signature == sig) {
+                            cached.value
+                        } else {
+                            val name = try {
+                                DripzCryptoEngine.decryptText(pl.cipherNameB64, key)
+                            } catch (_: Exception) {
+                                "Playlist cifrada"
+                            }
+                            DecryptedPlaylist(
+                                id = pl.id,
+                                name = name,
+                                trackIds = pl.trackIds,
+                                dolbyAtmosEnabled = pl.dolbyAtmosEnabled,
+                                createdAt = pl.createdAt
+                            ).also { playlistDecryptCache[pl.id] = CachedDecryptedPlaylist(sig, it) }
                         }
-                        DecryptedPlaylist(
-                            id = pl.id,
-                            name = name,
-                            trackIds = pl.trackIds,
-                            dolbyAtmosEnabled = pl.dolbyAtmosEnabled,
-                            createdAt = pl.createdAt
-                        )
                     }.sortedByDescending { it.createdAt?.seconds ?: 0L }
                     UiState.Success(decrypted)
                 }
             }
         }
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
-        initialValue = UiState.Loading
-    )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = UiState.Loading
+        )
 
     val profileErrorMessage: StateFlow<String?> = profileState.map {
         (it as? UiState.Error)?.message
@@ -446,6 +541,29 @@ class DripzViewModel(
         viewModelScope.launch {
             themeConfig.collect { cfg ->
                 player.applyEqualizerConfig(cfg.equalizer)
+                runMechanicTelemetryScan()
+            }
+        }
+
+        // Reactive telemetry monitoring when player errors, track list, network, or upload queue change
+        viewModelScope.launch {
+            combine(
+                playerState.map { it.errorMessage },
+                uploadQueueState.map { it.failedCount },
+                tracksState.map { (it as? UiState.Success)?.data?.size ?: 0 },
+                networkTransport
+            ) { _, _, _, _ -> Unit }.collect {
+                runMechanicTelemetryScan()
+            }
+        }
+
+        // 5-minute periodic mechanic check loop (auto-monitors app health like a car mechanic)
+        viewModelScope.launch {
+            while (true) {
+                delay(MechanicHealthReport.FIVE_MINUTES_MS)
+                if (themeConfig.value.mechanicAutoCheckEnabled) {
+                    runMechanicTelemetryScan()
+                }
             }
         }
     }
@@ -689,8 +807,33 @@ class DripzViewModel(
     suspend fun scanFolderTree(treeUri: Uri): FolderTreeAudioScan =
         offlineStorage.collectAudioUrisFromFolderTree(treeUri)
 
-    fun readUriDisplayName(uri: Uri): String =
-        offlineStorage.readUriDisplayName(uri)
+    suspend fun readUriDisplayNames(uris: List<Uri>): List<String> =
+        offlineStorage.readUriDisplayNames(uris)
+
+    private fun emitUploadQueueSnapshotLocked() {
+        _uploadQueueState.value = UploadQueueState(
+            items = uploadQueueItems.values.map { item ->
+                if (item.status == UploadTransferStatus.UPLOADING) {
+                    item.copy(progress = liveProgressById[item.id] ?: item.progress)
+                } else {
+                    item
+                }
+            },
+            selectedIds = uploadSelectedIds.toSet(),
+            isCloudBacked = isCloudBacked
+        )
+    }
+
+    private fun scheduleThrottledUploadProgressEmit() {
+        if (!progressEmitPending.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            delay(140L)
+            uploadQueueMutex.withLock {
+                emitUploadQueueSnapshotLocked()
+                progressEmitPending.set(false)
+            }
+        }
+    }
 
     fun uploadAudioUris(
         uris: List<Uri>,
@@ -708,8 +851,7 @@ class DripzViewModel(
             return
         }
         viewModelScope.launch {
-            val total = uris.size
-            val isSingle = total == 1
+            val isSingle = uris.size == 1
             var targetFolderId = folderId
             if (targetFolderId.isBlank() && !autoCreateFolderName.isNullOrBlank()) {
                 val createdFolder = repository.createFolder(
@@ -723,79 +865,374 @@ class DripzViewModel(
                     targetFolderId = newId
                 }
             }
-            var currentUsedBytes = (vaultLockState.value as? VaultLockState.Unlocked)?.profile?.totalBytesUsed ?: 0L
-            val deviceId = keyStoreManager.getOrCreateDeviceId(currentUserId)
-            var uploadedCount = 0
-            var lastError: String? = null
 
-            try {
-                uris.forEachIndexed { index, uri ->
-                    val prefix = if (total > 1) "(${index + 1}/$total) " else ""
-                    try {
-                        _transferStatus.value = TransferStatus("${prefix}Analizando etiquetas...", (index.toFloat() / total))
-                        val parsedRaw = offlineStorage.readAndParseAudioUri(
-                            uri = uri,
-                            selectedGenre = selectedGenre,
-                            customLyrics = if (isSingle) customLyrics else null
+            val names = offlineStorage.readUriDisplayNames(uris)
+            val newItems = uris.mapIndexed { idx, uri ->
+                val rawName = names.getOrElse(idx) { "audio_${idx + 1}" }
+                val baseTitle = if (isSingle && !customTitle.isNullOrBlank()) {
+                    customTitle.trim()
+                } else {
+                    rawName.substringBeforeLast('.').ifBlank { rawName }
+                }
+                UploadTransferItem(
+                    id = "upl_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                    uri = uri,
+                    fileName = rawName,
+                    displayTitle = baseTitle,
+                    folderId = targetFolderId,
+                    customTitle = if (isSingle) customTitle else null,
+                    customArtist = if (isSingle) customArtist else null,
+                    selectedGenre = selectedGenre,
+                    customLyrics = if (isSingle) customLyrics else null,
+                    status = UploadTransferStatus.QUEUED,
+                    progress = 0f
+                )
+            }
+
+            uploadQueueMutex.withLock {
+                newItems.forEach { item -> uploadQueueItems[item.id] = item }
+                emitUploadQueueSnapshotLocked()
+            }
+            pumpUploadQueue()
+        }
+    }
+
+    private fun pumpUploadQueue() {
+        val key = _masterKey.value ?: return
+        viewModelScope.launch {
+            val toLaunch = mutableListOf<UploadTransferItem>()
+            uploadQueueMutex.withLock {
+                while (activeUploadJobs.size + toLaunch.size < MAX_CONCURRENT_UPLOADS) {
+                    val next = uploadQueueItems.values.firstOrNull { item ->
+                        item.status == UploadTransferStatus.QUEUED &&
+                            !activeUploadJobs.containsKey(item.id) &&
+                            toLaunch.none { it.id == item.id }
+                    } ?: break
+                    uploadQueueItems[next.id] = next.copy(
+                        status = UploadTransferStatus.ANALYZING,
+                        progress = 0.02f,
+                        errorMessage = null
+                    )
+                    toLaunch.add(next)
+                }
+                if (toLaunch.isNotEmpty()) {
+                    emitUploadQueueSnapshotLocked()
+                }
+            }
+            if (toLaunch.isNotEmpty()) {
+                val deviceId = keyStoreManager.getOrCreateDeviceId(currentUserId)
+                toLaunch.forEach { item ->
+                    val job = viewModelScope.launch {
+                        runSingleUploadWorker(item, deviceId, key)
+                    }
+                    activeUploadJobs[item.id] = job
+                }
+            }
+        }
+    }
+
+    private suspend fun runSingleUploadWorker(
+        seedItem: UploadTransferItem,
+        deviceId: String,
+        key: SecretKey
+    ) {
+        var reservedBytes = 0L
+        try {
+            val parsedRaw = offlineStorage.readAndParseAudioUri(
+                uri = seedItem.uri,
+                selectedGenre = seedItem.selectedGenre,
+                customLyrics = seedItem.customLyrics
+            )
+            val parsed = parsedRaw.copy(
+                title = seedItem.customTitle?.trim()?.takeIf { it.isNotEmpty() } ?: parsedRaw.title,
+                artist = seedItem.customArtist?.trim()?.takeIf { it.isNotEmpty() } ?: parsedRaw.artist
+            )
+            val fileBytes = parsed.bytes.size.toLong()
+
+            if (isCloudBacked) {
+                val baseUsed = (vaultLockState.value as? VaultLockState.Unlocked)?.profile?.totalBytesUsed ?: 0L
+                val totalAfter = baseUsed + reservedCloudBytes.addAndGet(fileBytes)
+                reservedBytes = fileBytes
+                if (totalAfter > CLOUD_STORAGE_QUOTA_BYTES) {
+                    reservedCloudBytes.addAndGet(-reservedBytes)
+                    reservedBytes = 0L
+                    markTransferFailed(seedItem.id, "Límite de 50 GB alcanzado.")
+                    return
+                }
+            }
+
+            val stillUploading = uploadQueueMutex.withLock {
+                val current = uploadQueueItems[seedItem.id]
+                if (current == null || current.status == UploadTransferStatus.PAUSED) {
+                    false
+                } else {
+                    uploadQueueItems[seedItem.id] = current.copy(
+                        displayTitle = parsed.title,
+                        sizeBytes = fileBytes,
+                        status = UploadTransferStatus.UPLOADING,
+                        progress = 0.05f
+                    )
+                    emitUploadQueueSnapshotLocked()
+                    true
+                }
+            }
+            if (!stillUploading) return
+
+            val uploadResult = repository.uploadEncryptedTrack(
+                userId = currentUserId,
+                parsed = parsed,
+                folderId = seedItem.folderId,
+                deviceId = deviceId,
+                masterKey = key,
+                onProgress = { pct ->
+                    liveProgressById[seedItem.id] = pct.coerceIn(0f, 0.99f)
+                    scheduleThrottledUploadProgressEmit()
+                }
+            )
+
+            uploadResult.onSuccess {
+                var allBatchFinished = false
+                var completedTotal = 0
+                uploadQueueMutex.withLock {
+                    liveProgressById.remove(seedItem.id)
+                    val current = uploadQueueItems[seedItem.id]
+                    if (current != null) {
+                        uploadQueueItems[seedItem.id] = current.copy(
+                            status = UploadTransferStatus.COMPLETED,
+                            progress = 1f,
+                            errorMessage = null
                         )
-                        val parsed = if (isSingle) {
-                            parsedRaw.copy(
-                                title = customTitle?.trim()?.takeIf { it.isNotEmpty() } ?: parsedRaw.title,
-                                artist = customArtist?.trim()?.takeIf { it.isNotEmpty() } ?: parsedRaw.artist
-                            )
-                        } else {
-                            parsedRaw
-                        }
-
-                        if (isCloudBacked && currentUsedBytes + parsed.bytes.size.toLong() > CLOUD_STORAGE_QUOTA_BYTES) {
-                            lastError = "Límite de 50 GB alcanzado."
-                            return@forEachIndexed
-                        }
-
-                        repository.uploadEncryptedTrack(
-                            userId = currentUserId,
-                            parsed = parsed,
-                            folderId = targetFolderId,
-                            deviceId = deviceId,
-                            masterKey = key,
-                            onProgress = { itemPct ->
-                                val totalPct = (index + itemPct) / total.toFloat()
-                                val actionWord = if (isCloudBacked) "Subiendo a la nube" else "Guardando local"
-                                _transferStatus.value = TransferStatus(
-                                    label = "${prefix}$actionWord: ${parsed.title} (${(itemPct * 100).toInt()}%)",
-                                    progress = totalPct
-                                )
-                            }
-                        ).onSuccess {
-                            uploadedCount++
-                            currentUsedBytes += parsed.bytes.size.toLong()
-                        }.onFailure { err ->
-                            lastError = err.localizedMessage ?: "Error al subir ${parsed.title}"
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        lastError = e.localizedMessage ?: "No se pudo leer el archivo"
+                    }
+                    val remaining = uploadQueueItems.values.any {
+                        it.status == UploadTransferStatus.QUEUED ||
+                            it.status == UploadTransferStatus.ANALYZING ||
+                            it.status == UploadTransferStatus.UPLOADING
+                    }
+                    if (!remaining) {
+                        allBatchFinished = true
+                        completedTotal = uploadQueueItems.values.count { it.status == UploadTransferStatus.COMPLETED }
+                    }
+                    emitUploadQueueSnapshotLocked()
+                }
+                _offlineCacheTick.update { it + 1 }
+                if (allBatchFinished && completedTotal > 0) {
+                    syncCurrentDevice(DripzCryptoEngine.keyFingerprint(key))
+                    _toastMessage.value = if (completedTotal == 1) {
+                        if (isCloudBacked) "Canción subida a tu nube de 50 GB" else "Canción guardada en modo invitado"
+                    } else {
+                        if (isCloudBacked) "$completedTotal canciones subidas a tu nube" else "$completedTotal canciones guardadas localmente"
                     }
                 }
-
-                _offlineCacheTick.update { it + 1 }
-                if (uploadedCount > 0) {
-                    syncCurrentDevice(DripzCryptoEngine.keyFingerprint(key))
-                }
-                _toastMessage.value = when {
-                    uploadedCount == total && total == 1 ->
-                        if (isCloudBacked) "Canción subida a tu nube de 50 GB" else "Canción guardada en modo invitado"
-                    uploadedCount == total ->
-                        if (isCloudBacked) "$uploadedCount canciones subidas a tu nube (sin llenar el teléfono)" else "$uploadedCount canciones guardadas localmente"
-                    uploadedCount > 0 ->
-                        "$uploadedCount/$total canciones subidas · ${lastError ?: ""}".trim()
-                    else ->
-                        lastError ?: "No se pudieron subir los archivos seleccionados"
-                }
-            } finally {
-                _transferStatus.value = null
+            }.onFailure { err ->
+                markTransferFailed(seedItem.id, err.localizedMessage ?: "Error al subir ${parsed.title}")
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            markTransferFailed(seedItem.id, e.localizedMessage ?: "No se pudo leer el archivo")
+        } finally {
+            if (reservedBytes > 0L) {
+                reservedCloudBytes.addAndGet(-reservedBytes)
+            }
+            activeUploadJobs.remove(seedItem.id)
+            pumpUploadQueue()
+        }
+    }
+
+    private suspend fun markTransferFailed(id: String, message: String) {
+        uploadQueueMutex.withLock {
+            val current = uploadQueueItems[id]
+            if (current != null && current.status != UploadTransferStatus.PAUSED) {
+                uploadQueueItems[id] = current.copy(
+                    status = UploadTransferStatus.FAILED,
+                    errorMessage = message
+                )
+                emitUploadQueueSnapshotLocked()
+            }
+        }
+    }
+
+    fun toggleSelectUploadTransfer(id: String) {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                if (id in uploadQueueItems) {
+                    if (!uploadSelectedIds.add(id)) {
+                        uploadSelectedIds.remove(id)
+                    }
+                    emitUploadQueueSnapshotLocked()
+                }
+            }
+        }
+    }
+
+    fun toggleSelectAllUploadTransfers() {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                if (uploadSelectedIds.size == uploadQueueItems.size && uploadQueueItems.isNotEmpty()) {
+                    uploadSelectedIds.clear()
+                } else {
+                    uploadSelectedIds.clear()
+                    uploadSelectedIds.addAll(uploadQueueItems.keys)
+                }
+                emitUploadQueueSnapshotLocked()
+            }
+        }
+    }
+
+    fun pauseUploadTransfer(id: String) {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                pauseIdsLocked(setOf(id))
+                emitUploadQueueSnapshotLocked()
+            }
+            pumpUploadQueue()
+        }
+    }
+
+    fun resumeUploadTransfer(id: String) {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                resumeIdsLocked(setOf(id))
+                emitUploadQueueSnapshotLocked()
+            }
+            pumpUploadQueue()
+        }
+    }
+
+    fun deleteUploadTransfer(id: String) {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                deleteIdsLocked(setOf(id))
+                emitUploadQueueSnapshotLocked()
+            }
+            pumpUploadQueue()
+        }
+    }
+
+    fun pauseAllUploadTransfers() {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                pauseIdsLocked(uploadQueueItems.keys.toSet())
+                emitUploadQueueSnapshotLocked()
+            }
+            pumpUploadQueue()
+        }
+    }
+
+    fun resumeAllUploadTransfers() {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                resumeIdsLocked(uploadQueueItems.keys.toSet())
+                emitUploadQueueSnapshotLocked()
+            }
+            pumpUploadQueue()
+        }
+    }
+
+    fun deleteAllUploadTransfers() {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                deleteIdsLocked(uploadQueueItems.keys.toSet())
+                emitUploadQueueSnapshotLocked()
+            }
+            pumpUploadQueue()
+        }
+    }
+
+    fun pauseSelectedOrAllTransfers() {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                val targetIds = if (uploadSelectedIds.isNotEmpty()) uploadSelectedIds.toSet() else uploadQueueItems.keys.toSet()
+                pauseIdsLocked(targetIds)
+                emitUploadQueueSnapshotLocked()
+            }
+            pumpUploadQueue()
+        }
+    }
+
+    fun resumeSelectedOrAllTransfers() {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                val targetIds = if (uploadSelectedIds.isNotEmpty()) uploadSelectedIds.toSet() else uploadQueueItems.keys.toSet()
+                resumeIdsLocked(targetIds)
+                emitUploadQueueSnapshotLocked()
+            }
+            pumpUploadQueue()
+        }
+    }
+
+    fun deleteSelectedOrAllTransfers() {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                val targetIds = if (uploadSelectedIds.isNotEmpty()) uploadSelectedIds.toSet() else uploadQueueItems.keys.toSet()
+                deleteIdsLocked(targetIds)
+                emitUploadQueueSnapshotLocked()
+            }
+            pumpUploadQueue()
+        }
+    }
+
+    fun retryFailedUploadTransfers() {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                val failedIds = uploadQueueItems.values
+                    .filter { it.status == UploadTransferStatus.FAILED }
+                    .map { it.id }
+                    .toSet()
+                resumeIdsLocked(failedIds)
+                emitUploadQueueSnapshotLocked()
+            }
+            pumpUploadQueue()
+        }
+    }
+
+    fun clearCompletedUploadTransfers() {
+        viewModelScope.launch {
+            uploadQueueMutex.withLock {
+                val doneIds = uploadQueueItems.values
+                    .filter { it.status == UploadTransferStatus.COMPLETED }
+                    .map { it.id }
+                    .toSet()
+                deleteIdsLocked(doneIds)
+                emitUploadQueueSnapshotLocked()
+            }
+        }
+    }
+
+    private fun pauseIdsLocked(targetIds: Set<String>) {
+        targetIds.forEach { id ->
+            val current = uploadQueueItems[id] ?: return@forEach
+            if (current.isPausable) {
+                liveProgressById.remove(id)
+                uploadQueueItems[id] = current.copy(
+                    status = UploadTransferStatus.PAUSED,
+                    progress = 0f
+                )
+                activeUploadJobs.remove(id)?.cancel()
+            }
+        }
+    }
+
+    private fun resumeIdsLocked(targetIds: Set<String>) {
+        targetIds.forEach { id ->
+            val current = uploadQueueItems[id] ?: return@forEach
+            if (current.isResumable) {
+                liveProgressById.remove(id)
+                uploadQueueItems[id] = current.copy(
+                    status = UploadTransferStatus.QUEUED,
+                    progress = 0f,
+                    errorMessage = null
+                )
+            }
+        }
+    }
+
+    private fun deleteIdsLocked(targetIds: Set<String>) {
+        targetIds.forEach { id ->
+            liveProgressById.remove(id)
+            activeUploadJobs.remove(id)?.cancel()
+            uploadQueueItems.remove(id)
+            uploadSelectedIds.remove(id)
         }
     }
 
@@ -1550,16 +1987,256 @@ class DripzViewModel(
     fun resetEqualizer() {
         val next = EqualizerConfig(
             enabled = true,
-            preset = EqualizerPreset.STUDIO_FLAT,
-            bandLevelsMb = EqualizerPreset.STUDIO_FLAT.defaultBandsMb,
-            bassBoostStrength = 0,
+            preset = EqualizerPreset.CLEAN_DEEP_BASS,
+            bandLevelsMb = EqualizerPreset.CLEAN_DEEP_BASS.defaultBandsMb,
+            bassBoostStrength = 350,
             spatialStrength = 750,
-            loudnessGainMb = 0
+            loudnessGainMb = 150,
+            antiDistortionLimiter = true
         )
         viewModelScope.launch {
             themeRepository.setEqualizerConfig(next)
-            _toastMessage.value = "Ecualizador restablecido a plano"
+            _toastMessage.value = "Ecualizador ajustado con bajos limpios anti-distorsión"
         }
+    }
+
+    fun setAntiDistortionLimiter(enabled: Boolean) {
+        val next = themeConfig.value.equalizer.copy(antiDistortionLimiter = enabled)
+        viewModelScope.launch {
+            themeRepository.setEqualizerConfig(next)
+            _toastMessage.value = if (enabled) {
+                "Protección anti-distorsión activada"
+            } else {
+                "Protección anti-distorsión desactivada"
+            }
+        }
+    }
+
+    fun setMechanicAutoCheckEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            themeRepository.setMechanicAutoCheckEnabled(enabled)
+            if (enabled) runMechanicTelemetryScan()
+            _toastMessage.value = if (enabled) {
+                "Mecánico automático cada 5 min activado"
+            } else {
+                "Escaneo automático pausado (puedes escanear manualmente)"
+            }
+        }
+    }
+
+    private fun buildTelemetrySnapshot(): AppTelemetrySnapshot {
+        val allTracks = (tracksState.value as? UiState.Success)?.data ?: emptyList()
+        val brokenZeroChunk = if (isCloudBacked) {
+            allTracks.count { it.cloudSynced && it.chunkCount == 0L && !it.cachedOffline }
+        } else {
+            0
+        }
+        val cloudBytes = (vaultLockState.value as? VaultLockState.Unlocked)?.profile?.totalBytesUsed ?: 0L
+        return AppTelemetrySnapshot(
+            isCloudBacked = isCloudBacked,
+            isGuestSession = isGuestSession,
+            networkTransport = networkTransport.value,
+            themeConfig = themeConfig.value,
+            playerState = playerState.value,
+            uploadQueueState = uploadQueueState.value,
+            totalTracks = allTracks.size,
+            brokenZeroChunkTracksCount = brokenZeroChunk,
+            cloudBytesUsed = cloudBytes,
+            offlineBytesUsed = offlineStorage.getTotalOfflineBytes(currentUserId),
+            playbackCacheBytes = offlineStorage.getPlaybackCacheBytes(),
+            serverHealth = serverHealth.value
+        )
+    }
+
+    fun runMechanicTelemetryScan(): MechanicHealthReport {
+        val report = DripzTelemetryInspector.inspect(buildTelemetrySnapshot())
+        _mechanicReport.value = report
+        return report
+    }
+
+    fun applyAiEqSuggestion(suggestion: AiEqSuggestion) {
+        val next = EqualizerConfig(
+            enabled = true,
+            preset = EqualizerPreset.CUSTOM,
+            bandLevelsMb = suggestion.bandLevelsMb,
+            bassBoostStrength = suggestion.bassBoostStrength,
+            spatialStrength = suggestion.spatialStrength,
+            loudnessGainMb = suggestion.loudnessGainMb,
+            antiDistortionLimiter = suggestion.antiDistortionLimiter
+        )
+        viewModelScope.launch {
+            themeRepository.setEqualizerConfig(next)
+            _toastMessage.value = "Ajuste IA \"${suggestion.presetLabel}\" aplicado al ecualizador"
+            runMechanicTelemetryScan()
+        }
+    }
+
+    fun executeMechanicRepair(action: MechanicRepairAction) {
+        when (action) {
+            MechanicRepairAction.FIX_EQ_CLEAN_BASS -> {
+                val clean = EqualizerConfig(
+                    enabled = true,
+                    preset = EqualizerPreset.CLEAN_DEEP_BASS,
+                    bandLevelsMb = EqualizerPreset.CLEAN_DEEP_BASS.defaultBandsMb,
+                    bassBoostStrength = 350,
+                    spatialStrength = themeConfig.value.equalizer.spatialStrength,
+                    loudnessGainMb = 120,
+                    antiDistortionLimiter = true
+                )
+                viewModelScope.launch {
+                    themeRepository.setEqualizerConfig(clean)
+                    _toastMessage.value = "Ecualizador calibrado: bajos limpios sin distorsión"
+                    runMechanicTelemetryScan()
+                }
+            }
+            MechanicRepairAction.ENABLE_ANTI_DISTORTION -> setAntiDistortionLimiter(true)
+            MechanicRepairAction.RETRY_FAILED_UPLOADS -> {
+                retryFailedUploadTransfers()
+                _toastMessage.value = "Reintentando transferencias fallidas..."
+            }
+            MechanicRepairAction.CLEAR_PLAYER_ERROR -> {
+                player.dismissError()
+                clearPlaybackCache()
+                runMechanicTelemetryScan()
+            }
+            MechanicRepairAction.CLEAR_PLAYBACK_CACHE -> {
+                clearPlaybackCache()
+                runMechanicTelemetryScan()
+            }
+            MechanicRepairAction.TEST_SYNC_SERVER -> testActiveServerConnection()
+            MechanicRepairAction.DISABLE_OFFLINE_BLOCK -> setOfflineOnlyMode(false)
+            MechanicRepairAction.DELETE_BROKEN_ZERO_CHUNK_TRACKS -> {
+                val broken = ((tracksState.value as? UiState.Success)?.data ?: emptyList())
+                    .filter { it.cloudSynced && it.chunkCount == 0L && !it.cachedOffline }
+                if (broken.isNotEmpty()) {
+                    deleteTracks(broken)
+                } else {
+                    _toastMessage.value = "No hay pistas dañadas pendientes"
+                }
+            }
+        }
+    }
+
+    fun autoRepairSafeIssues() {
+        val findings = runMechanicTelemetryScan().findings
+        val safeActions = findings.mapNotNull { it.repairAction }
+            .filter { it != MechanicRepairAction.DELETE_BROKEN_ZERO_CHUNK_TRACKS }
+            .distinct()
+        if (safeActions.isEmpty()) {
+            _toastMessage.value = "Todo está afinado al 100%, no hubo reparaciones automáticas pendientes"
+            return
+        }
+        safeActions.forEach { executeMechanicRepair(it) }
+    }
+
+    fun runAiFullMechanicDiagnosis(userGoal: String) {
+        mechanicChatJob?.cancel()
+        val cleanGoal = userGoal.trim().ifBlank { "Revisa toda la app, corrige errores y ajusta el ecualizador sin distorsión." }
+        val userMsg = MechanicChatMessage(
+            id = "msg_${UUID.randomUUID().toString().take(8)}",
+            isUser = true,
+            text = cleanGoal
+        )
+        _mechanicMessages.update { it + userMsg }
+        mechanicChatJob = viewModelScope.launch {
+            _mechanicAiState.value = MechanicAiState.Analyzing
+            val snapshot = buildTelemetrySnapshot()
+            val result = aiMechanic.diagnoseAndTune(snapshot, cleanGoal)
+            result.onSuccess { diag ->
+                val formatted = buildString {
+                    appendLine(diag.diagnosisSummary)
+                    if (diag.warningsAndPrevention.isNotEmpty()) {
+                        appendLine()
+                        appendLine("Puntos detectados y prevención:")
+                        diag.warningsAndPrevention.forEach { appendLine("• $it") }
+                    }
+                    if (diag.recommendedSteps.isNotEmpty()) {
+                        appendLine()
+                        appendLine("Ajustes recomendados:")
+                        diag.recommendedSteps.forEach { appendLine("• $it") }
+                    }
+                    diag.eqSuggestion?.bassExplanation?.takeIf { it.isNotBlank() }?.let { tip ->
+                        appendLine()
+                        append("Tip bajos limpios: $tip")
+                    }
+                }.trim()
+                val reply = MechanicChatMessage(
+                    id = "msg_${UUID.randomUUID().toString().take(8)}",
+                    isUser = false,
+                    text = formatted,
+                    eqSuggestion = diag.eqSuggestion,
+                    repairActions = diag.repairActions
+                )
+                _mechanicMessages.update { it + reply }
+                _mechanicAiState.value = MechanicAiState.Idle
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "No se pudo completar el diagnóstico con Gemini AI."
+                _mechanicAiState.value = MechanicAiState.Error(msg)
+                _mechanicMessages.update {
+                    it + MechanicChatMessage(
+                        id = "msg_${UUID.randomUUID().toString().take(8)}",
+                        isUser = false,
+                        text = msg,
+                        isError = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun askMechanicQuestion(question: String) {
+        val clean = question.trim()
+        if (clean.isEmpty()) return
+        mechanicChatJob?.cancel()
+        val userMsg = MechanicChatMessage(
+            id = "msg_${UUID.randomUUID().toString().take(8)}",
+            isUser = true,
+            text = clean
+        )
+        val historySnapshot = _mechanicMessages.value
+        _mechanicMessages.update { it + userMsg }
+        mechanicChatJob = viewModelScope.launch {
+            _mechanicAiState.value = MechanicAiState.Analyzing
+            val snapshot = buildTelemetrySnapshot()
+            var latestText = ""
+            try {
+                aiMechanic.streamQuestion(snapshot, historySnapshot, clean).collect { partial ->
+                    latestText = partial
+                    _mechanicAiState.value = MechanicAiState.Streaming(partial)
+                }
+                if (latestText.isNotBlank()) {
+                    _mechanicMessages.update {
+                        it + MechanicChatMessage(
+                            id = "msg_${UUID.randomUUID().toString().take(8)}",
+                            isUser = false,
+                            text = latestText
+                        )
+                    }
+                    _mechanicAiState.value = MechanicAiState.Idle
+                } else {
+                    _mechanicAiState.value = MechanicAiState.Error("El Mecánico IA no devolvió respuesta.")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.localizedMessage ?: "Error al consultar al Mecánico IA."
+                _mechanicAiState.value = MechanicAiState.Error(msg)
+                _mechanicMessages.update {
+                    it + MechanicChatMessage(
+                        id = "msg_${UUID.randomUUID().toString().take(8)}",
+                        isUser = false,
+                        text = msg,
+                        isError = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearMechanicChat() {
+        mechanicChatJob?.cancel()
+        _mechanicMessages.value = emptyList()
+        _mechanicAiState.value = MechanicAiState.Idle
     }
 
     fun clearVaultError() {
@@ -1580,5 +2257,6 @@ class DripzViewModel(
     private companion object {
         const val TAG = "DripzVM"
         const val STOP_TIMEOUT_MS = 5000L
+        const val MAX_CONCURRENT_UPLOADS = 3
     }
 }

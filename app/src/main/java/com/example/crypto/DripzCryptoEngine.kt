@@ -128,10 +128,19 @@ object DripzCryptoEngine {
     }
 
     fun encryptBytes(plain: ByteArray, key: SecretKey): EncryptedBytesPayload {
+        return encryptBytesRange(plain, 0, plain.size, key)
+    }
+
+    fun encryptBytesRange(
+        plain: ByteArray,
+        offset: Int,
+        length: Int,
+        key: SecretKey
+    ): EncryptedBytesPayload {
         val iv = ByteArray(IV_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
         val cipher = Cipher.getInstance(AES_MODE)
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-        val encrypted = cipher.doFinal(plain)
+        val encrypted = cipher.doFinal(plain, offset, length)
         return EncryptedBytesPayload(
             cipherBytes = encrypted,
             ivB64 = encodeB64(iv)

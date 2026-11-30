@@ -479,6 +479,7 @@ enum class EqualizerPreset(
     val label: String,
     val defaultBandsMb: List<Int>
 ) {
+    CLEAN_DEEP_BASS("Bajos Limpios Pro", listOf(450, 220, -180, 180, 320)),
     TRAP_808("Trap 808", listOf(750, 450, -150, 300, 500)),
     DRILL_UK("Drill", listOf(850, 500, 100, 450, 350)),
     HIP_HOP("Hip-Hop Boom Bap", listOf(600, 350, 50, 200, 400)),
@@ -490,17 +491,18 @@ enum class EqualizerPreset(
 
     companion object {
         fun fromRaw(raw: String?): EqualizerPreset =
-            entries.firstOrNull { it.name == raw } ?: TRAP_808
+            entries.firstOrNull { it.name == raw } ?: CLEAN_DEEP_BASS
     }
 }
 
 data class EqualizerConfig(
     val enabled: Boolean = true,
-    val preset: EqualizerPreset = EqualizerPreset.TRAP_808,
-    val bandLevelsMb: List<Int> = EqualizerPreset.TRAP_808.defaultBandsMb,
-    val bassBoostStrength: Int = 450,
+    val preset: EqualizerPreset = EqualizerPreset.CLEAN_DEEP_BASS,
+    val bandLevelsMb: List<Int> = EqualizerPreset.CLEAN_DEEP_BASS.defaultBandsMb,
+    val bassBoostStrength: Int = 350,
     val spatialStrength: Int = 750,
-    val loudnessGainMb: Int = 200
+    val loudnessGainMb: Int = 150,
+    val antiDistortionLimiter: Boolean = true
 )
 
 data class ThemeConfig(
@@ -515,5 +517,6 @@ data class ThemeConfig(
     val syncServerHost: String = DEFAULT_SYNC_SERVER_HOST,
     val syncServerEnabled: Boolean = true,
     val configuredServers: List<String> = listOf(DEFAULT_SYNC_SERVER_HOST),
-    val equalizer: EqualizerConfig = EqualizerConfig()
+    val equalizer: EqualizerConfig = EqualizerConfig(),
+    val mechanicAutoCheckEnabled: Boolean = true
 )

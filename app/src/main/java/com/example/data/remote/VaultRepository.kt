@@ -26,15 +26,22 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.SecretKey
 
 class VaultRepository(
@@ -566,9 +573,12 @@ class VaultRepository(
     ): Result<String> {
         val trackId = "trk_${UUID.randomUUID().toString().replace("-", "").take(16)}"
         val path = "users/$userId/tracks/$trackId"
+        var uidForCleanup: String? = null
+        var metadataCommitted = false
         return try {
             val uid = requireUserId()
             check(uid == userId)
+            uidForCleanup = uid
             onProgress(0.05f)
 
             val dek = DripzCryptoEngine.generateTrackDek()
@@ -589,28 +599,63 @@ class VaultRepository(
                 DripzCryptoEngine.sha256Hex(parsed.bytes)
             }
 
-            // Cloud-first storage (MEGA/MediaFire style): keep audio strictly in cloud unless >26 MB fallback
+            // Cloud-first storage (up to ~165 MB per track via 650 KB chunks x 255)
             val canUploadChunks = parsed.bytes.size <= MAX_CLOUD_AUDIO_BYTES
             if (!canUploadChunks) {
                 offlineStorage.saveEncryptedTrackOffline(uid, trackId, parsed.bytes, dek)
             }
-            onProgress(0.20f)
-            val chunks = if (canUploadChunks) {
-                withContext(Dispatchers.Default) {
-                    val list = mutableListOf<ByteArray>()
-                    var offset = 0
-                    while (offset < parsed.bytes.size) {
-                        val end = (offset + CHUNK_PLAIN_BYTES).coerceAtMost(parsed.bytes.size)
-                        list.add(parsed.bytes.copyOfRange(offset, end))
-                        offset = end
-                    }
-                    list
-                }
+            onProgress(0.15f)
+
+            val totalChunks = if (canUploadChunks && parsed.bytes.isNotEmpty()) {
+                (parsed.bytes.size + CHUNK_PLAIN_BYTES - 1) / CHUNK_PLAIN_BYTES
             } else {
-                emptyList()
+                0
             }
 
             val trackRef = userDocRef(uid).collection("tracks").document(trackId)
+
+            // CRITICAL: Upload ALL chunks BEFORE creating the track metadata document
+            // so incomplete/cancelled tracks NEVER appear in the library as broken rows.
+            if (canUploadChunks && totalChunks > 0) {
+                val batchGroups = (0 until totalChunks).chunked(CHUNKS_PER_BATCH)
+                val completedChunks = AtomicInteger(0)
+                val batchLimiter = Semaphore(MAX_PARALLEL_CHUNK_BATCHES)
+
+                coroutineScope {
+                    batchGroups.map { chunkIndices ->
+                        async {
+                            batchLimiter.withPermit {
+                                val batch = db.batch()
+                                for (index in chunkIndices) {
+                                    val start = index * CHUNK_PLAIN_BYTES
+                                    val len = (parsed.bytes.size - start).coerceAtMost(CHUNK_PLAIN_BYTES)
+                                    val encrypted = withContext(Dispatchers.Default) {
+                                        DripzCryptoEngine.encryptBytesRange(parsed.bytes, start, len, dek)
+                                    }
+                                    val cipherB64 = withContext(Dispatchers.Default) {
+                                        DripzCryptoEngine.encodeB64(encrypted.cipherBytes)
+                                    }
+                                    val chunkDocId = "chk_${index.toString().padStart(4, '0')}"
+                                    val chunkPayload = mapOf(
+                                        "userId" to uid,
+                                        "chunkIndex" to index.toLong(),
+                                        "cipherB64" to cipherB64,
+                                        "ivB64" to encrypted.ivB64,
+                                        "plainByteLength" to len.toLong(),
+                                        "createdAt" to FieldValue.serverTimestamp()
+                                    )
+                                    batch.set(trackRef.collection("chunks").document(chunkDocId), chunkPayload)
+                                }
+                                batch.commit().await()
+                                val done = completedChunks.addAndGet(chunkIndices.size)
+                                val pct = 0.15f + (0.78f * done / totalChunks.toFloat())
+                                onProgress(pct)
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+
             val trackPayload = mapOf(
                 "userId" to uid,
                 "folderId" to folderId.take(128),
@@ -628,7 +673,7 @@ class VaultRepository(
                 "bitrateKbps" to parsed.bitrateKbps,
                 "durationMs" to parsed.durationMs,
                 "originalSizeBytes" to parsed.bytes.size.toLong(),
-                "chunkCount" to chunks.size.toLong(),
+                "chunkCount" to totalChunks.toLong(),
                 "sha256Hex" to sha256Hex,
                 "favorite" to false,
                 "cloudSynced" to canUploadChunks,
@@ -637,53 +682,66 @@ class VaultRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            trackRef.set(trackPayload).await()
-            onProgress(0.35f)
 
-            if (canUploadChunks && chunks.isNotEmpty()) {
-                chunks.forEachIndexed { index, plainChunk ->
-                    val encrypted = withContext(Dispatchers.Default) {
-                        DripzCryptoEngine.encryptBytes(plainChunk, dek)
-                    }
-                    val chunkDocId = "chk_${index.toString().padStart(4, '0')}"
-                    val chunkPayload = mapOf(
-                        "userId" to uid,
-                        "chunkIndex" to index.toLong(),
-                        "cipherB64" to DripzCryptoEngine.encodeB64(encrypted.cipherBytes),
-                        "ivB64" to encrypted.ivB64,
-                        "plainByteLength" to plainChunk.size.toLong(),
-                        "createdAt" to FieldValue.serverTimestamp()
-                    )
-                    trackRef.collection("chunks").document(chunkDocId).set(chunkPayload).await()
-                    val pct = 0.35f + (0.60f * (index + 1) / chunks.size.toFloat())
-                    onProgress(pct)
-                }
-            }
-
-            // Update vault byte counter and folder track counter cleanly
-            userDocRef(uid).update(
+            // Commit track metadata + storage counter + folder counter together atomically
+            val finalBatch = db.batch()
+            finalBatch.set(trackRef, trackPayload)
+            finalBatch.update(
+                userDocRef(uid),
                 mapOf(
                     "totalBytesUsed" to FieldValue.increment(parsed.bytes.size.toLong()),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
-
+            )
             if (folderId.isNotBlank()) {
-                userDocRef(uid).collection("folders").document(folderId).update(
+                finalBatch.update(
+                    userDocRef(uid).collection("folders").document(folderId),
                     mapOf(
                         "trackCount" to FieldValue.increment(1L),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
+                )
             }
+            finalBatch.commit().await()
+            metadataCommitted = true
 
             onProgress(1f)
             Result.success(trackId)
         } catch (e: CancellationException) {
+            val uid = uidForCleanup
+            if (!metadataCommitted && uid != null) {
+                withContext(NonCancellable) {
+                    cleanupOrphanChunks(uid, trackId)
+                }
+            }
             throw e
         } catch (e: Exception) {
+            val uid = uidForCleanup
+            if (!metadataCommitted && uid != null) {
+                withContext(NonCancellable) {
+                    cleanupOrphanChunks(uid, trackId)
+                }
+            }
             handleFirestoreError(e, OperationType.CREATE, path)
             Result.failure(e)
+        }
+    }
+
+    private suspend fun cleanupOrphanChunks(uid: String, trackId: String) {
+        try {
+            val chunks = userDocRef(uid).collection("tracks").document(trackId)
+                .collection("chunks")
+                .get()
+                .await()
+            if (!chunks.isEmpty) {
+                chunks.documents.chunked(200).forEach { docs ->
+                    val batch = db.batch()
+                    docs.forEach { batch.delete(it.reference) }
+                    batch.commit().await()
+                }
+            }
+            offlineStorage.deleteOfflineTrack(uid, trackId)
+        } catch (_: Exception) {
         }
     }
 
@@ -694,28 +752,51 @@ class VaultRepository(
         onProgress: (Float) -> Unit = {}
     ): ByteArray {
         onProgress(0.15f)
-        val chunkDocs = userDocRef(uid).collection("tracks").document(trackId)
+        val trackRef = userDocRef(uid).collection("tracks").document(trackId)
+        val chunkDocs = trackRef
             .collection("chunks")
             .get()
             .await()
             .toObjects(EncryptedChunk::class.java)
             .sortedBy { it.chunkIndex }
 
-        require(chunkDocs.isNotEmpty()) {
-            "Los fragmentos cifrados no están disponibles en la nube para esta pista."
+        if (chunkDocs.isEmpty()) {
+            val trackSnap = try {
+                trackRef.get().await()
+            } catch (_: Exception) {
+                null
+            }
+            val expectedChunks = trackSnap?.getLong("chunkCount") ?: 0L
+            val cloudSynced = trackSnap?.getBoolean("cloudSynced") ?: true
+            val msg = when {
+                !cloudSynced -> "Esta pista supera el límite en la nube y solo existe localmente en el dispositivo donde se subió."
+                expectedChunks > 0L -> "Esta pista quedó incompleta al subirse (0/$expectedChunks fragmentos). Elimínala y súbela de nuevo."
+                else -> "Los fragmentos cifrados no están disponibles en la nube para esta pista. Elimínala y súbela de nuevo."
+            }
+            throw IllegalStateException(msg)
         }
 
         val totalPlainSize = chunkDocs.sumOf { it.plainByteLength.toInt() }
+        val decryptedSlices = withContext(Dispatchers.Default) {
+            val doneCount = AtomicInteger(0)
+            coroutineScope {
+                chunkDocs.map { chunk ->
+                    async {
+                        val cipherBytes = DripzCryptoEngine.decodeB64(chunk.cipherB64)
+                        val plain = DripzCryptoEngine.decryptBytes(cipherBytes, chunk.ivB64, dek)
+                        val done = doneCount.incrementAndGet()
+                        onProgress(0.15f + 0.75f * done / chunkDocs.size.toFloat())
+                        plain
+                    }
+                }.awaitAll()
+            }
+        }
+
         val assembled = ByteArray(totalPlainSize)
         var cursor = 0
-        chunkDocs.forEachIndexed { idx, chunk ->
-            val plainBytes = withContext(Dispatchers.Default) {
-                val cipherBytes = DripzCryptoEngine.decodeB64(chunk.cipherB64)
-                DripzCryptoEngine.decryptBytes(cipherBytes, chunk.ivB64, dek)
-            }
+        decryptedSlices.forEach { plainBytes ->
             System.arraycopy(plainBytes, 0, assembled, cursor, plainBytes.size)
             cursor += plainBytes.size
-            onProgress(0.15f + 0.75f * (idx + 1) / chunkDocs.size.toFloat())
         }
         return assembled
     }
@@ -991,8 +1072,12 @@ class VaultRepository(
             check(uid == userId)
             val trackRef = userDocRef(uid).collection("tracks").document(trackId)
             val chunks = trackRef.collection("chunks").get().await()
-            for (doc in chunks.documents) {
-                doc.reference.delete().await()
+            if (!chunks.isEmpty) {
+                chunks.documents.chunked(200).forEach { docs ->
+                    val batch = db.batch()
+                    docs.forEach { batch.delete(it.reference) }
+                    batch.commit().await()
+                }
             }
             trackRef.delete().await()
             offlineStorage.deleteOfflineTrack(uid, trackId)
@@ -1201,8 +1286,10 @@ class VaultRepository(
     }
 
     companion object {
-        const val CHUNK_PLAIN_BYTES = 450_000 // ~600 KB in Base64, well below 1 MiB Firestore limit
-        const val MAX_CLOUD_AUDIO_BYTES = 26_000_000 // ~58 chunks max (<= 60 rule limit)
+        const val CHUNK_PLAIN_BYTES = 650_000 // ~867 KB in Base64, safely below 1 MiB Firestore limit
+        const val CHUNKS_PER_BATCH = 6 // ~5.2 MB per WriteBatch, safely below 10 MiB RPC limit
+        const val MAX_PARALLEL_CHUNK_BATCHES = 2
+        const val MAX_CLOUD_AUDIO_BYTES = 165_000_000 // ~254 chunks max (<= 260 rule limit)
         val USERNAME_REGEX = Regex("""^[a-zA-Z0-9._-]{3,30}$""")
     }
 }

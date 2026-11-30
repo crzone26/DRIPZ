@@ -94,6 +94,7 @@ import com.example.ui.components.FolderActionsSheetContent
 import com.example.ui.components.FolderDestinationMode
 import com.example.ui.components.FolderEditorDialog
 import com.example.ui.components.FolderMoveOrCopyDialog
+import com.example.ui.components.InteractiveUploadProgressBanner
 import com.example.ui.components.MeltingCupIcon
 import com.example.ui.components.MoveTrackDialog
 import com.example.ui.components.RenameTrackDialog
@@ -101,6 +102,7 @@ import com.example.ui.components.collectFolderSubtreeIds
 import com.example.ui.components.folderColor
 import com.example.ui.components.folderIcon
 import com.example.ui.components.formatBytes
+import com.example.ui.transfers.UploadQueueState
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -110,7 +112,12 @@ fun FoldersScreen(
     playerState: PlayerUiState,
     isCloudBacked: Boolean,
     transferStatus: TransferStatus?,
+    uploadQueueState: UploadQueueState,
     compactMode: Boolean,
+    onOpenTransferManager: () -> Unit,
+    onPauseAllUploads: () -> Unit,
+    onResumeAllUploads: () -> Unit,
+    onDeleteAllOrClearUploads: () -> Unit,
     onCreateFolder: (String, FolderColorToken, FolderIconKey, String) -> Unit,
     onRenameFolder: (String, String, FolderColorToken, FolderIconKey) -> Unit,
     onMoveFolder: (String, String) -> Unit,
@@ -443,6 +450,15 @@ fun FoldersScreen(
                 )
             }
         }
+
+        InteractiveUploadProgressBanner(
+            queueState = uploadQueueState,
+            onOpenManager = onOpenTransferManager,
+            onPauseAll = onPauseAllUploads,
+            onResumeAll = onResumeAllUploads,
+            onDeleteAllOrClear = onDeleteAllOrClearUploads,
+            modifier = Modifier.padding(bottom = 8.dp)
+        )
 
         transferStatus?.let { status ->
             Surface(

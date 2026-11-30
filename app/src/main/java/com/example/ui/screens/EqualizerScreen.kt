@@ -21,10 +21,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SurroundSound
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -68,6 +71,8 @@ fun EqualizerScreen(
     onBassBoostChange: (Int) -> Unit,
     onSpatialStrengthChange: (Int) -> Unit,
     onLoudnessGainChange: (Int) -> Unit,
+    onToggleAntiDistortion: (Boolean) -> Unit,
+    onOpenAiMechanicBassTune: () -> Unit,
     onResetEqualizer: () -> Unit
 ) {
     val tokens = LocalDripzTokens.current
@@ -405,6 +410,53 @@ fun EqualizerScreen(
                             onChange = { onLoudnessGainChange(it.roundToInt()) }
                         )
 
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Shield,
+                                    contentDescription = null,
+                                    tint = primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column {
+                                    Text(
+                                        text = "Protección Anti-Distorsión",
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Text(
+                                        text = "Compensa headroom para bajos limpios sin saturar",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = equalizerConfig.antiDistortionLimiter,
+                                onCheckedChange = onToggleAntiDistortion,
+                                modifier = Modifier.testTag("eq_anti_distortion_switch")
+                            )
+                        }
+
+                        Button(
+                            onClick = onOpenAiMechanicBassTune,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("eq_open_ai_tuner_button"),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.size(6.dp))
+                            Text("Ajustar bajos sin distorsión con IA")
+                        }
+
                         OutlinedButton(
                             onClick = onResetEqualizer,
                             modifier = Modifier.fillMaxWidth(),
@@ -412,7 +464,7 @@ fun EqualizerScreen(
                         ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.size(6.dp))
-                            Text("Restablecer ecualizador plano")
+                            Text("Restablecer bajos limpios")
                         }
                         }
                     }

@@ -77,6 +77,9 @@ class OfflineVaultStorage(private val context: Context) {
     fun getTotalOfflineBytes(userId: String): Long =
         userOfflineDir(userId).listFiles()?.sumOf { it.length() } ?: 0L
 
+    fun getPlaybackCacheBytes(): Long =
+        playbackCacheDir().listFiles()?.sumOf { it.length() } ?: 0L
+
     suspend fun saveEncryptedTrackOffline(
         userId: String,
         trackId: String,
@@ -278,6 +281,10 @@ class OfflineVaultStorage(private val context: Context) {
         return fileName
     }
 
+    suspend fun readUriDisplayNames(uris: List<Uri>): List<String> = withContext(Dispatchers.IO) {
+        uris.map { readUriDisplayName(it) }
+    }
+
     suspend fun collectAudioUrisFromFolderTree(treeUri: Uri): FolderTreeAudioScan = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -373,14 +380,27 @@ class OfflineVaultStorage(private val context: Context) {
         customLyrics: String? = null
     ): ParsedAudioFile = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
-        val fileName = readUriDisplayName(uri)
+        var fileName = "pista_sin_titulo"
+        var declaredSize = -1L
+        try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0) fileName = cursor.getString(nameIdx) ?: fileName
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) declaredSize = cursor.getLong(sizeIdx)
+                }
+            }
+        } catch (_: Exception) {
+        }
 
         val mimeType = resolver.getType(uri) ?: "audio/mpeg"
         val format = AudioFormat.detect(fileName, mimeType)
 
+        val initialCapacity = if (declaredSize in 1L..(200L * 1024L * 1024L)) declaredSize.toInt() else 64 * 1024
         val bytes = resolver.openInputStream(uri)?.use { input ->
-            val buffer = ByteArrayOutputStream()
-            val chunk = ByteArray(16 * 1024)
+            val buffer = ByteArrayOutputStream(initialCapacity)
+            val chunk = ByteArray(64 * 1024)
             var read: Int
             while (input.read(chunk).also { read = it } != -1) {
                 buffer.write(chunk, 0, read)
@@ -500,7 +520,7 @@ class OfflineVaultStorage(private val context: Context) {
     private companion object {
         const val MAX_STREAM_CACHE_FILES = 2
         const val MAX_STREAM_CACHE_BYTES = 35L * 1024L * 1024L
-        const val MAX_FOLDER_SCAN_FILES = 500
+        const val MAX_FOLDER_SCAN_FILES = 10_000
         val SUPPORTED_AUDIO_EXTENSIONS = setOf(
             "mp3", "mp4", "m4a", "ec3", "eac3", "flac", "wav",
             "alac", "aiff", "aif", "opus", "aac", "ogg", "wma"

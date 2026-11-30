@@ -34,9 +34,11 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -95,6 +97,7 @@ import com.example.data.model.DecryptedTrack
 import com.example.data.model.ThemeConfig
 import com.example.data.remote.DripzLibraryRepository
 import com.example.data.remote.VaultRepository
+import com.example.ai.MechanicHealthLevel
 import com.example.notifications.OfflineDownloadNotifier
 import com.example.player.DripzAudioPlayer
 import com.example.ui.auth.AuthScreen
@@ -106,6 +109,7 @@ import com.example.ui.components.DeleteTrackConfirmDialog
 import com.example.ui.components.DripzStarIcon
 import com.example.ui.components.EditTrackTagsAndCoverDialog
 import com.example.ui.components.LyricsEditorDialog
+import com.example.ui.components.MechanicAiSheet
 import com.example.ui.components.MeltingCupIcon
 import com.example.ui.components.MoveTrackDialog
 import com.example.ui.components.PlayerAndPlaylistSheetContent
@@ -114,11 +118,13 @@ import com.example.ui.components.QuickSearchOverlay
 import com.example.ui.components.RenameTrackDialog
 import com.example.ui.components.TrackActionsSheetContent
 import com.example.ui.components.UploadAudioDialog
+import com.example.ui.components.UploadTransferManagerSheet
 import com.example.ui.screens.DevicesScreen
 import com.example.ui.screens.EqualizerScreen
 import com.example.ui.screens.FoldersScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.VaultScreen
+import com.example.ui.theme.DripzSuccess
 import com.example.ui.theme.DripzTheme
 import com.example.ui.vault.VaultLockScreen
 import com.google.firebase.Firebase
@@ -254,6 +260,10 @@ private fun AuthenticatedDripzShell(
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val trackFilter by viewModel.trackFilter.collectAsStateWithLifecycle()
     val transferStatus by viewModel.transferStatus.collectAsStateWithLifecycle()
+    val uploadQueueState by viewModel.uploadQueueState.collectAsStateWithLifecycle()
+    val mechanicReport by viewModel.mechanicReport.collectAsStateWithLifecycle()
+    val mechanicAiState by viewModel.mechanicAiState.collectAsStateWithLifecycle()
+    val mechanicMessages by viewModel.mechanicMessages.collectAsStateWithLifecycle()
     val vaultError by viewModel.vaultError.collectAsStateWithLifecycle()
     val profileError by viewModel.profileErrorMessage.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
@@ -329,7 +339,15 @@ private fun AuthenticatedDripzShell(
             var showDevicesSheet by remember { mutableStateOf(false) }
             var showProfileSheet by remember { mutableStateOf(false) }
             var showQuickSearch by remember { mutableStateOf(false) }
+            var showMechanicSheet by remember { mutableStateOf(false) }
+            var showTransferManagerSheet by remember { mutableStateOf(false) }
             var pendingOpenFolderId by remember { mutableStateOf<String?>(null) }
+
+            LaunchedEffect(uploadQueueState.totalCount) {
+                if (uploadQueueState.totalCount == 0) {
+                    showTransferManagerSheet = false
+                }
+            }
 
             val openAudioLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -337,8 +355,10 @@ private fun AuthenticatedDripzShell(
                 if (uris.isNotEmpty()) {
                     val merged = (pendingUris + uris).distinctBy { it.toString() }
                     pendingUris = merged
-                    pendingFileNames = merged.map { viewModel.readUriDisplayName(it) }
                     pendingSourceFolderName = null
+                    scope.launch {
+                        pendingFileNames = viewModel.readUriDisplayNames(merged)
+                    }
                 }
             }
 
@@ -350,7 +370,7 @@ private fun AuthenticatedDripzShell(
                     scope.launch {
                         val scan = viewModel.scanFolderTree(treeUri)
                         pendingUris = scan.audioUris
-                        pendingFileNames = scan.audioUris.map { viewModel.readUriDisplayName(it) }
+                        pendingFileNames = viewModel.readUriDisplayNames(scan.audioUris)
                         pendingSourceFolderName = scan.folderName
                         isScanningFolder = false
                         if (scan.audioUris.isEmpty()) {
@@ -548,6 +568,11 @@ private fun AuthenticatedDripzShell(
                             DripzTopHeaderBar(
                                 userDisplayName = activeProfileDisplayName,
                                 isGuestSession = isGuestSession,
+                                mechanicHealthLevel = mechanicReport.level,
+                                onMechanicClick = {
+                                    viewModel.runMechanicTelemetryScan()
+                                    showMechanicSheet = true
+                                },
                                 onQuickSearchClick = { showQuickSearch = true },
                                 onProfileClick = { showProfileSheet = true }
                             )
@@ -641,7 +666,12 @@ private fun AuthenticatedDripzShell(
                                         playerState = playerState,
                                         isCloudBacked = viewModel.isCloudBacked,
                                         transferStatus = transferStatus,
+                                        uploadQueueState = uploadQueueState,
                                         compactMode = themeConfig.compactMode,
+                                        onOpenTransferManager = { showTransferManagerSheet = true },
+                                        onPauseAllUploads = viewModel::pauseAllUploadTransfers,
+                                        onResumeAllUploads = viewModel::resumeAllUploadTransfers,
+                                        onDeleteAllOrClearUploads = viewModel::deleteAllUploadTransfers,
                                         onCreateFolder = viewModel::createFolder,
                                         onRenameFolder = viewModel::renameFolder,
                                         onMoveFolder = viewModel::moveFolder,
@@ -686,6 +716,13 @@ private fun AuthenticatedDripzShell(
                                         onBassBoostChange = viewModel::setBassBoost,
                                         onSpatialStrengthChange = viewModel::setSpatialStrength,
                                         onLoudnessGainChange = viewModel::setLoudnessGain,
+                                        onToggleAntiDistortion = viewModel::setAntiDistortionLimiter,
+                                        onOpenAiMechanicBassTune = {
+                                            showMechanicSheet = true
+                                            viewModel.runAiFullMechanicDiagnosis(
+                                                "Ajusta mi ecualizador para tener bajos profundos y limpios sin nada de distorsión en 60Hz y 230Hz."
+                                            )
+                                        },
                                         onResetEqualizer = viewModel::resetEqualizer
                                     )
                                 }
@@ -700,8 +737,13 @@ private fun AuthenticatedDripzShell(
                                         searchQuery = searchQuery,
                                         activeFilter = trackFilter,
                                         transferStatus = transferStatus,
+                                        uploadQueueState = uploadQueueState,
                                         compactMode = themeConfig.compactMode,
                                         offlineBytes = viewModel.offlineStorageBytes(),
+                                        onOpenTransferManager = { showTransferManagerSheet = true },
+                                        onPauseAllUploads = viewModel::pauseAllUploadTransfers,
+                                        onResumeAllUploads = viewModel::resumeAllUploadTransfers,
+                                        onDeleteAllOrClearUploads = viewModel::deleteAllUploadTransfers,
                                         onSearchChange = viewModel::updateSearchQuery,
                                         onFilterChange = viewModel::updateTrackFilter,
                                         onUploadClick = {
@@ -1140,6 +1182,40 @@ private fun AuthenticatedDripzShell(
                     )
                 }
             }
+
+            if (showTransferManagerSheet && uploadQueueState.totalCount > 0) {
+                UploadTransferManagerSheet(
+                    queueState = uploadQueueState,
+                    onDismiss = { showTransferManagerSheet = false },
+                    onToggleSelectAll = viewModel::toggleSelectAllUploadTransfers,
+                    onToggleSelectItem = viewModel::toggleSelectUploadTransfer,
+                    onPauseSelectedOrAll = viewModel::pauseSelectedOrAllTransfers,
+                    onResumeSelectedOrAll = viewModel::resumeSelectedOrAllTransfers,
+                    onDeleteSelectedOrAll = viewModel::deleteSelectedOrAllTransfers,
+                    onPauseSingle = viewModel::pauseUploadTransfer,
+                    onResumeSingle = viewModel::resumeUploadTransfer,
+                    onDeleteSingle = viewModel::deleteUploadTransfer,
+                    onRetryFailed = viewModel::retryFailedUploadTransfers,
+                    onClearCompleted = viewModel::clearCompletedUploadTransfers
+                )
+            }
+            if (showMechanicSheet) {
+                MechanicAiSheet(
+                    report = mechanicReport,
+                    aiState = mechanicAiState,
+                    messages = mechanicMessages,
+                    autoCheckEvery5Min = themeConfig.mechanicAutoCheckEnabled,
+                    onDismiss = { showMechanicSheet = false },
+                    onToggleAutoCheck5Min = viewModel::setMechanicAutoCheckEnabled,
+                    onScanNow = { viewModel.runMechanicTelemetryScan() },
+                    onAutoRepairAll = viewModel::autoRepairSafeIssues,
+                    onExecuteRepair = viewModel::executeMechanicRepair,
+                    onApplyEqSuggestion = viewModel::applyAiEqSuggestion,
+                    onRunAiDiagnosis = viewModel::runAiFullMechanicDiagnosis,
+                    onAskQuestion = viewModel::askMechanicQuestion,
+                    onClearChat = viewModel::clearMechanicChat
+                )
+            }
         }
     }
 }
@@ -1148,6 +1224,8 @@ private fun AuthenticatedDripzShell(
 private fun DripzTopHeaderBar(
     userDisplayName: String,
     isGuestSession: Boolean,
+    mechanicHealthLevel: MechanicHealthLevel,
+    onMechanicClick: () -> Unit,
     onQuickSearchClick: () -> Unit,
     onProfileClick: () -> Unit
 ) {
@@ -1202,42 +1280,73 @@ private fun DripzTopHeaderBar(
                         }
                     }
 
+                    val healthDotColor = when (mechanicHealthLevel) {
+                        MechanicHealthLevel.OPTIMAL -> DripzSuccess
+                        MechanicHealthLevel.ATTENTION -> MaterialTheme.colorScheme.tertiary
+                        MechanicHealthLevel.CRITICAL -> MaterialTheme.colorScheme.error
+                    }
+
                     Box(
                         modifier = Modifier
-                            .height(48.dp)
+                            .size(48.dp)
                             .clip(RoundedCornerShape(6.dp))
                             .clickable(
-                                onClickLabel = "Abrir buscador rápido",
+                                onClickLabel = "Abrir Mecánico IA",
+                                onClick = onMechanicClick
+                            )
+                            .testTag("top_ai_mechanic_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(primary.copy(alpha = 0.14f))
+                                .border(1.dp, primary.copy(alpha = 0.5f), RoundedCornerShape(6.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = "Mecánico IA DRIPZ",
+                                tint = primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(4.dp)
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(healthDotColor)
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(
+                                onClickLabel = "Buscador rápido",
                                 onClick = onQuickSearchClick
                             )
                             .testTag("top_quick_search_button"),
                         contentAlignment = Alignment.Center
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                            border = BorderStroke(1.dp, primary.copy(alpha = 0.45f))
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
+                                .border(1.dp, primary.copy(alpha = 0.45f), RoundedCornerShape(6.dp)),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .height(38.dp)
-                                    .padding(horizontal = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
-                                    contentDescription = "Buscador rápido",
-                                    tint = primary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Buscar",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = "Buscador rápido",
+                                tint = primary,
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                     }
 

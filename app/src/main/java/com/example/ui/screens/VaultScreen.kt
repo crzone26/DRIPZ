@@ -64,10 +64,12 @@ import com.example.ui.TrackFilter
 import com.example.ui.TransferStatus
 import com.example.ui.UiState
 import com.example.ui.components.DripzStaggeredEntrance
+import com.example.ui.components.InteractiveUploadProgressBanner
 import com.example.ui.components.TrackRowItem
 import com.example.ui.components.formatBytes
 import com.example.ui.theme.DripzSuccess
 import com.example.ui.theme.LocalDripzTokens
+import com.example.ui.transfers.UploadQueueState
 
 @Composable
 fun VaultScreen(
@@ -79,8 +81,13 @@ fun VaultScreen(
     searchQuery: String,
     activeFilter: TrackFilter,
     transferStatus: TransferStatus?,
+    uploadQueueState: UploadQueueState,
     compactMode: Boolean,
     offlineBytes: Long,
+    onOpenTransferManager: () -> Unit,
+    onPauseAllUploads: () -> Unit,
+    onResumeAllUploads: () -> Unit,
+    onDeleteAllOrClearUploads: () -> Unit,
     onSearchChange: (String) -> Unit,
     onFilterChange: (TrackFilter) -> Unit,
     onUploadClick: () -> Unit,
@@ -150,7 +157,7 @@ fun VaultScreen(
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = "Rap · Hip-Hop · Drill · R&B · Trap · ${keyFingerprint.take(11)}",
+                                        text = "Todos los géneros · Hi-Fi · ${keyFingerprint.take(11)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary
                                     )
@@ -268,6 +275,17 @@ fun VaultScreen(
                         }
                     }
                 }
+            }
+
+            // Interactive Multi-Track Upload Queue Banner
+            item {
+                InteractiveUploadProgressBanner(
+                    queueState = uploadQueueState,
+                    onOpenManager = onOpenTransferManager,
+                    onPauseAll = onPauseAllUploads,
+                    onResumeAll = onResumeAllUploads,
+                    onDeleteAllOrClear = onDeleteAllOrClearUploads
+                )
             }
 
             // Active Upload/Download Progress Banner
